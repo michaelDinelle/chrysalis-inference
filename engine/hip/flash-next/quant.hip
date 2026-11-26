@@ -53,6 +53,11 @@ __device__ __forceinline__ void iq4_block(int4 w, int4 &lo, int4 &hi) {
     const int2 p0 = iq4_lookup(w.x), p1 = iq4_lookup(w.y), p2 = iq4_lookup(w.z), p3 = iq4_lookup(w.w);
     lo = make_int4(p0.x, p1.x, p2.x, p3.x); hi = make_int4(p0.y, p1.y, p2.y, p3.y);
 }
+__device__ __forceinline__ int4 ld16_nt(const void *p) {
+    typedef int i4v __attribute__((ext_vector_type(4)));
+    const i4v v = __builtin_nontemporal_load((const i4v *)p);
+    return make_int4(v[0], v[1], v[2], v[3]);
+}
 __device__ __forceinline__ int dot16(int4 w, int4 x, int acc) {
     return dot4(w.w, x.w, dot4(w.z, x.z, dot4(w.y, x.y, dot4(w.x, x.x, acc))));
 }
@@ -76,7 +81,7 @@ __device__ __forceinline__ void rows_dot(const QTensor *const W[R], const int ro
 #pragma unroll
             for (int r = 0; r < R; r++) {
                 const int8_t *wr = (const int8_t *)W[r]->q + (size_t)row[r] * K + ch * 32;
-                w0[r] = *(const int4 *)wr; w1[r] = *(const int4 *)(wr + 16);
+                w0[r] = ld16_nt(wr); w1[r] = ld16_nt(wr + 16);
                 dw[r] = __half2float(W[r]->d[(size_t)row[r] * (K / 32) + ch]);
             }
 #pragma unroll
@@ -95,7 +100,7 @@ __device__ __forceinline__ void rows_dot(const QTensor *const W[R], const int ro
 #pragma unroll
             for (int r = 0; r < R; r++) {
                 const size_t gsb = (size_t)row[r] * (K / 256) + sb;
-                const int4 w = *(const int4 *)(W[r]->q + (size_t)row[r] * (K / 2) + sb * 128 + ib * 16);
+                const int4 w = ld16_nt(W[r]->q + (size_t)row[r] * (K / 2) + sb * 128 + ib * 16);
                 const int2 p0 = iq4_lookup(w.x), p1 = iq4_lookup(w.y), p2 = iq4_lookup(w.z), p3 = iq4_lookup(w.w);
                 lo[r] = make_int4(p0.x, p1.x, p2.x, p3.x); hi[r] = make_int4(p0.y, p1.y, p2.y, p3.y);
                 dl[r] = __half2float(W[r]->d[gsb]) * iq4_scale(*W[r], gsb, ib);
@@ -114,7 +119,7 @@ __device__ __forceinline__ void rows_dot(const QTensor *const W[R], const int ro
             int4 lo[R], hi[R]; float dw[R];
 #pragma unroll
             for (int r = 0; r < R; r++) {
-                const int4 w = *(const int4 *)(W[r]->q + (size_t)row[r] * (K / 2) + ch * 16);
+                const int4 w = ld16_nt(W[r]->q + (size_t)row[r] * (K / 2) + ch * 16);
                 iq4_block(w, lo[r], hi[r]);
                 dw[r] = __half2float(W[r]->d[(size_t)row[r] * (K / 32) + ch]);
             }
@@ -135,10 +140,10 @@ __device__ __forceinline__ void rows_dot(const QTensor *const W[R], const int ro
             for (int r = 0; r < R; r++) {
                 const size_t gsb = (size_t)row[r] * (K / 256) + sb;
                 const uint8_t *qp = W[r]->q + gsb * 64 + 32 * n;
-                const int4 A = *(const int4 *)qp, B = *(const int4 *)(qp + 16);
+                const int4 A = ld16_nt(qp), B = ld16_nt(qp + 16);
                 const float d = __half2float(W[r]->d[gsb]);
                 if constexpr (QT == Q3_K) {
-                    const int4 HA = *(const int4 *)(W[r]->qh + gsb * 32), HB = *(const int4 *)(W[r]->qh + gsb * 32 + 16);
+                    const int4 HA = ld16_nt(W[r]->qh + gsb * 32), HB = ld16_nt(W[r]->qh + gsb * 32 + 16);
                     const int bit = 4 * n + j;
                     lo[r] = make_int4(q3_vals(A.x, HA.x, j, bit), q3_vals(A.y, HA.y, j, bit), q3_vals(A.z, HA.z, j, bit), q3_vals(A.w, HA.w, j, bit));
                     hi[r] = make_int4(q3_vals(B.x, HB.x, j, bit), q3_vals(B.y, HB.y, j, bit), q3_vals(B.z, HB.z, j, bit), q3_vals(B.w, HB.w, j, bit));
@@ -175,8 +180,8 @@ __device__ __forceinline__ void rows_dot(const QTensor *const W[R], const int ro
             for (int r = 0; r < R; r++) {
                 const size_t gsb = (size_t)row[r] * (K / 256) + sb;
                 const uint8_t *ql = W[r]->q + (size_t)row[r] * (K / 2) + sb * 128 + h * 64 + c * 16;
-                const int4 A = *(const int4 *)ql, B = *(const int4 *)(ql + 32);
-                const int4 H = *(const int4 *)(W[r]->qh + (size_t)row[r] * (K / 4) + sb * 64 + h * 32 + c * 16);
+                const int4 A = ld16_nt(ql), B = ld16_nt(ql + 32);
+                const int4 H = ld16_nt(W[r]->qh + (size_t)row[r] * (K / 4) + sb * 64 + h * 32 + c * 16);
                 const int8_t *s8 = (const int8_t *)W[r]->sc + gsb * 16 + h * 8 + c;
                 const float dd = __half2float(W[r]->d[gsb]);
                 q[r][0] = make_int4(q6_unpack(A.x, H.x), q6_unpack(A.y, H.y), q6_unpack(A.z, H.z), q6_unpack(A.w, H.w));
@@ -209,8 +214,8 @@ __device__ __forceinline__ void rows_dot_any(const QTensor *const W[R], const in
 }
 
 template <int T, int R>
-__global__ __launch_bounds__(256) void k_gemv(GemvArgs a) {
-    int row = (blockIdx.x * 8 + threadIdx.x / 32) * R, s = 0;
+__global__ __launch_bounds__(128) void k_gemv(GemvArgs a) {
+    int row = (blockIdx.x * 4 + threadIdx.x / 32) * R, s = 0;
     const int lane = threadIdx.x % 32;
     while (s < a.nseg - 1 && row >= a.seg[s].W.rows) row -= a.seg[s++].W.rows;
     if (row >= a.seg[s].W.rows) return;
@@ -272,8 +277,8 @@ template <int T>
 static void gemv_launch(const GemvArgs &a, int rows, hipStream_t st) {
     if (a.seg[0].W.type == Q8_0 && a.seg[0].W.cols >= 4096 && rows >= 1024 && rows <= 8192 && a.nseg == 1)
         k_gemv_sk<Q8_0, T><<<(rows + 1) / 2, 256, 0, st>>>(a);
-    else if (T >= 5) k_gemv<T, 2><<<(rows + 15) / 16, 256, 0, st>>>(a);
-    else k_gemv<T, 1><<<(rows + 7) / 8, 256, 0, st>>>(a);
+    else if (T >= 5) k_gemv<T, 2><<<(rows + 7) / 8, 128, 0, st>>>(a);
+    else k_gemv<T, 1><<<(rows + 3) / 4, 128, 0, st>>>(a);
 }
 
 void gemv(const GemvArgs &a, hipStream_t st) {
@@ -541,28 +546,14 @@ __global__ void k_embed(QTensor W, const int *tokens, const half *const *rows, f
     const int row = tokens[t];
     for (int c = threadIdx.x; c < K / 32; c += blockDim.x) {
         float *o = out + (size_t)t * K + c * 32;
-        if (W.type == Q8_0) {
-            const uint8_t *blk = W.q + ((size_t)row * (K / 32) + c) * 34;
-            const float d = __half2float(__ushort_as_half(*(const uint16_t *)blk));
-            for (int j = 0; j < 32; j++) o[j] = d * (int8_t)blk[2 + j];
-            continue;
-        }
-        const int sb = c >> 3, ib = c & 7;
-        const size_t gsb = (size_t)row * (K / 256) + sb;
-        const float dl = __half2float(W.d[gsb]) * iq4_scale(W, gsb, ib);
-        const uint32_t *w = (const uint32_t *)(W.q + (size_t)row * (K / 2) + sb * 128 + ib * 16);
-        for (int k = 0; k < 4; k++) {
-            const int2 p = iq4_lookup(w[k]);
-            for (int j = 0; j < 4; j++) {
-                o[4 * k + j] = dl * (int8_t)(p.x >> 8 * j);
-                o[16 + 4 * k + j] = dl * (int8_t)(p.y >> 8 * j);
-            }
-        }
+        const uint8_t *blk = W.q + ((size_t)row * (K / 32) + c) * 34;
+        const float d = __half2float(__ushort_as_half(*(const uint16_t *)blk));
+        for (int j = 0; j < 32; j++) o[j] = d * (int8_t)blk[2 + j];
     }
 }
 
 void embed(const QTensor &W, const int *tokens, const half *const *rows, int T, float *out, hipStream_t st) {
-    if (W.type != IQ4_XS && W.type != Q8_0) FAIL("embed: token embeddings must be IQ4_XS or Q8_0 (GGUF blocks)");
+    if (W.type != Q8_0) FAIL("embed: token embeddings must be Q8_0 (GGUF blocks)");
     k_embed<<<dim3(1, T), 256, 0, st>>>(W, tokens, rows, out);
 }
 
@@ -632,80 +623,168 @@ __device__ __forceinline__ float aos_dot(const uint8_t *row, int lane, const int
 }
 
 template <int QT>
-__device__ __forceinline__ void cold_glu(const uint8_t *gate, const uint8_t *up, int slot, int j, QAct x, QAct hq, int4 *tile0,
-                                         int4 *tile1, float *act) {
+__device__ __forceinline__ void cold_glu(const uint8_t *gate, const uint8_t *up, int slot, const int *js, int nj, QAct x, QAct hq,
+                                         int4 *tile0, int4 *tile1, float (*act)[32]) {
     constexpr int RB = D / 256 * qbytes_of(QT);
-    const int wave = threadIdx.x / 32, lane = threadIdx.x % 32, t = j / TOPK_E;
-    const int8_t *xq = x.q + (size_t)t * D;
-    const float *xd = x.d + (size_t)t * (D / 32);
-    int xs16[3][2] = {};
-    if constexpr (QT == Q2_K)
-        for (int i = 0, ch = lane; ch < D / 32; ch += 32, i++) {
-            xs16[i][0] = sum16(*(const int4 *)(xq + ch * 32)); xs16[i][1] = sum16(*(const int4 *)(xq + ch * 32 + 16));
-        }
+    const int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
     for (int k = 0; k < 32 / CG_ROWS; k++) {
         const size_t r0 = (size_t)slot * FE + blockIdx.x * 32 + k * CG_ROWS;
         const int4 *g = (const int4 *)(gate + r0 * RB), *u = (const int4 *)(up + r0 * RB);
         for (int i = threadIdx.x; i < CG_ROWS * RB / 16; i += 256) { tile0[i] = g[i]; tile1[i] = u[i]; }
         __syncthreads();
-        const float ag = aos_dot<QT>((const uint8_t *)tile0 + wave * RB, lane, xq, xd, xs16);
-        const float au = aos_dot<QT>((const uint8_t *)tile1 + wave * RB, lane, xq, xd, xs16);
-        const float v = silu(warp_sum(ag)) * warp_sum(au);
-        if (lane == 0) act[k * CG_ROWS + wave] = v;
+        for (int m = 0; m < nj; m++) {
+            const int t = js[m] / TOPK_E;
+            const int8_t *xq = x.q + (size_t)t * D;
+            const float *xd = x.d + (size_t)t * (D / 32);
+            int xs16[3][2] = {};
+            if constexpr (QT == Q2_K)
+                for (int i = 0, ch = lane; ch < D / 32; ch += 32, i++) {
+                    xs16[i][0] = sum16(*(const int4 *)(xq + ch * 32)); xs16[i][1] = sum16(*(const int4 *)(xq + ch * 32 + 16));
+                }
+            const float ag = aos_dot<QT>((const uint8_t *)tile0 + wave * RB, lane, xq, xd, xs16);
+            const float au = aos_dot<QT>((const uint8_t *)tile1 + wave * RB, lane, xq, xd, xs16);
+            const float v = silu(warp_sum(ag)) * warp_sum(au);
+            if (lane == 0) act[m][k * CG_ROWS + wave] = v;
+        }
         __syncthreads();
     }
-    if (wave == 0) {
-        const float a = act[lane], d = warp_max(fabsf(a)) / 127.0f;
+    if (wave < nj) {
+        const float a = act[wave][lane], d = warp_max(fabsf(a)) / 127.0f;
+        const int j = js[wave];
         hq.q[(size_t)j * FE + blockIdx.x * 32 + lane] = (int8_t)__float2int_rn(d > 0 ? a / d : 0.0f);
         if (lane == 0) hq.d[((size_t)j * FE + blockIdx.x * 32) / 32] = d;
     }
 }
 
-__device__ __forceinline__ void cold_down(const uint8_t *down, int slot, int j, int r0, QAct hq, const float *wts, float *y, int4 *tile) {
+__device__ __forceinline__ void cold_down(const uint8_t *down, int slot, const int *js, int nj, int r0, QAct hq, const float *wts, float *y, int4 *tile) {
     constexpr int RB = FE / 32 * 18;
     const int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int4 *src = (const int4 *)(down + ((size_t)slot * D + r0) * RB);
     for (int i = threadIdx.x; i < CD_ROWS * RB / 16; i += 256) tile[i] = src[i];
     __syncthreads();
-    const int8_t *h = hq.q + (size_t)j * FE;
-    const float *hd = hq.d + (size_t)j * (FE / 32);
     for (int rr = 0; rr < CD_ROWS / 8; rr++) {
         const int r = wave * (CD_ROWS / 8) + rr;
-        float acc = 0;
+        int4 lo, hi; float dw = 0;
         if (lane < FE / 32) {
             const uint8_t *blk = (const uint8_t *)tile + r * RB + lane * 18;
             const uint16_t *q16 = (const uint16_t *)(blk + 2);
-            int4 lo, hi;
             iq4_block(make_int4(q16[0] | (uint32_t)q16[1] << 16, q16[2] | (uint32_t)q16[3] << 16,
                                 q16[4] | (uint32_t)q16[5] << 16, q16[6] | (uint32_t)q16[7] << 16), lo, hi);
-            const int4 a = *(const int4 *)(h + lane * 32), b = *(const int4 *)(h + lane * 32 + 16);
-            acc = __half2float(*(const __half *)blk) * hd[lane] * dot16(hi, b, dot16(lo, a, 0));
+            dw = __half2float(*(const __half *)blk);
         }
-        const float v = warp_sum(acc);
-        if (lane == 0) y[(size_t)j * D + r0 + r] = wts[j] * v;
+        for (int m = 0; m < nj; m++) {
+            const int j = js[m];
+            float acc = 0;
+            if (lane < FE / 32) {
+                const int8_t *h = hq.q + (size_t)j * FE;
+                const float *hd = hq.d + (size_t)j * (FE / 32);
+                const int4 a = *(const int4 *)(h + lane * 32), b = *(const int4 *)(h + lane * 32 + 16);
+                acc = dw * hd[lane] * dot16(hi, b, dot16(lo, a, 0));
+            }
+            const float v = warp_sum(acc);
+            if (lane == 0) y[(size_t)j * D + r0 + r] = wts[j] * v;
+        }
     }
+}
+
+__device__ __forceinline__ int pick_order(const int *hot_slot, int T, bool has_shared, int by, int &kind, int *js, int &nj) {
+    const int N = T * TOPK_E;
+    int ord = 0;
+    for (int p = 0; p < N; p++) {
+        const int hs = hot_slot[p];
+        if (hs > -2 || hs == EMU_PICK) continue;
+        bool seen = false;
+        for (int q = 0; q < p; q++) if (hot_slot[q] == hs) { seen = true; break; }
+        if (seen) continue;
+        if (ord == by) {
+            kind = 0; nj = 0;
+            for (int q = p; q < N && nj < 8; q++) if (hot_slot[q] == hs) js[nj++] = q;
+            return hs;
+        }
+        ord++;
+    }
+    if (has_shared) {
+        if (ord == by) { kind = 1; nj = T; return 0; }
+        ord++;
+    }
+    for (int p = 0; p < N; p++) {
+        const int hs = hot_slot[p];
+        if (hs < 0) continue;
+        if (ord == by) { kind = 2; js[0] = p; nj = 1; return hs; }
+        ord++;
+    }
+    kind = -1; nj = 0; return -1;
 }
 
 __global__ __launch_bounds__(256) void k_glu_dec(QTensor gate, QTensor up, const uint8_t *fmt, QTensor sgate, QTensor sup, ColdDec c,
                                                  const int *hot_slot, int T, QAct x, QAct hq) {
     __shared__ int4 tile[2][CG_ROWS * (D / 256 * 136) / 16];
-    __shared__ float act[32];
-    const int j = blockIdx.y;
-    const bool shared = j >= T * TOPK_E;
-    const int hs = shared ? 0 : hot_slot[j];
-    if (hs == -1 || hs == EMU_PICK || (hs >= 0 && !shared && gate.type < 0) || (hs <= -2 && !c.down)) return;
-    if (hs <= -2) {
+    __shared__ float act[8][32];
+    int kind, js[8], nj;
+    const int hs = pick_order(hot_slot, T, sgate.type >= 0, blockIdx.y, kind, js, nj);
+    if (kind < 0 || (kind == 0 && !c.down) || (kind == 2 && gate.type < 0)) return;
+    if (kind == 0) {
         const int slot = -2 - hs, grp = slot >= c.n0, s = grp ? slot - c.n0 : slot;
         switch (c.type[grp]) {
-            case Q3_K: cold_glu<Q3_K>(c.gate[grp], c.up[grp], s, j, x, hq, tile[0], tile[1], act); break;
-            case Q2_K: cold_glu<Q2_K>(c.gate[grp], c.up[grp], s, j, x, hq, tile[0], tile[1], act); break;
-            default: cold_glu<IQ4_XS>(c.gate[grp], c.up[grp], s, j, x, hq, tile[0], tile[1], act); break;
+            case Q3_K: cold_glu<Q3_K>(c.gate[grp], c.up[grp], s, js, nj, x, hq, tile[0], tile[1], act); break;
+            case Q2_K: cold_glu<Q2_K>(c.gate[grp], c.up[grp], s, js, nj, x, hq, tile[0], tile[1], act); break;
+            default: cold_glu<IQ4_XS>(c.gate[grp], c.up[grp], s, js, nj, x, hq, tile[0], tile[1], act); break;
         }
         return;
     }
-    const int wave = threadIdx.x / 32, lane = threadIdx.x % 32, t = shared ? j - T * TOPK_E : j / TOPK_E;
-    const int f = shared || !fmt ? -1 : fmt[hs];
-    const QTensor G = shared ? sgate : f >= 0 ? slot_view(gate, hs, f) : gate, U = shared ? sup : f >= 0 ? slot_view(up, hs, f) : up;
+    const int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (kind == 1) {
+        const int K = sgate.cols, n64 = K / 64;
+        for (int i = 0; i < 4; i++) {
+            const int row = blockIdx.x * 32 + wave * 4 + i;
+            float acc[2][8] = {};
+            for (int ch = lane; ch < n64; ch += 32) {
+                const int sb = ch >> 2, h = (ch >> 1) & 1, cc = ch & 1;
+                const size_t gsb = (size_t)row * (K / 256) + sb;
+                int4 q[2][4]; float sc[2][4];
+                const QTensor *W[2] = {&sgate, &sup};
+#pragma unroll
+                for (int r = 0; r < 2; r++) {
+                    const uint8_t *ql = W[r]->q + (size_t)row * (K / 2) + sb * 128 + h * 64 + cc * 16;
+                    const int4 A = ld16_nt(ql), B = ld16_nt(ql + 32);
+                    const int4 H = ld16_nt(W[r]->qh + (size_t)row * (K / 4) + sb * 64 + h * 32 + cc * 16);
+                    const int8_t *s8 = (const int8_t *)W[r]->sc + gsb * 16 + h * 8 + cc;
+                    const float dd = __half2float(W[r]->d[gsb]);
+                    q[r][0] = make_int4(q6_unpack(A.x, H.x), q6_unpack(A.y, H.y), q6_unpack(A.z, H.z), q6_unpack(A.w, H.w));
+                    q[r][1] = make_int4(q6_unpack(B.x, H.x >> 2), q6_unpack(B.y, H.y >> 2), q6_unpack(B.z, H.z >> 2), q6_unpack(B.w, H.w >> 2));
+                    q[r][2] = make_int4(q6_unpack(A.x >> 4, H.x >> 4), q6_unpack(A.y >> 4, H.y >> 4), q6_unpack(A.z >> 4, H.z >> 4), q6_unpack(A.w >> 4, H.w >> 4));
+                    q[r][3] = make_int4(q6_unpack(B.x >> 4, H.x >> 6), q6_unpack(B.y >> 4, H.y >> 6), q6_unpack(B.z >> 4, H.z >> 6), q6_unpack(B.w >> 4, H.w >> 6));
+#pragma unroll
+                    for (int k = 0; k < 4; k++) sc[r][k] = dd * s8[2 * k];
+                }
+                for (int t = 0; t < T; t++) {
+#pragma unroll
+                    for (int k = 0; k < 4; k++) {
+                        const int blk = sb * 8 + h * 4 + k;
+                        const int4 a = *(const int4 *)(x.q + (size_t)t * K + blk * 32 + cc * 16);
+                        const float xd = x.d[t * (K / 32) + blk];
+                        acc[0][t] += sc[0][k] * xd * dot16(q[0][k], a, 0);
+                        acc[1][t] += sc[1][k] * xd * dot16(q[1][k], a, 0);
+                    }
+                }
+            }
+            for (int t = 0; t < T; t++) {
+                const float v = silu(warp_sum(acc[0][t])) * warp_sum(acc[1][t]);
+                if (lane == 0) act[t][wave * 4 + i] = v;
+            }
+        }
+        __syncthreads();
+        if (wave < T) {
+            const float a = act[wave][lane], d = warp_max(fabsf(a)) / 127.0f;
+            const int jj = T * TOPK_E + wave;
+            hq.q[(size_t)jj * FE + blockIdx.x * 32 + lane] = (int8_t)__float2int_rn(d > 0 ? a / d : 0.0f);
+            if (lane == 0) hq.d[((size_t)jj * FE + blockIdx.x * 32) / 32] = d;
+        }
+        return;
+    }
+    const int j = js[0], t = j / TOPK_E;
+    const int f = !fmt ? -1 : fmt[hs];
+    const QTensor G = f >= 0 ? slot_view(gate, hs, f) : gate, U = f >= 0 ? slot_view(up, hs, f) : up;
     const int r0 = f >= 0 ? 0 : hs * FE;
     const QTensor *W[8];
     int rows[8];
@@ -716,15 +795,15 @@ __global__ __launch_bounds__(256) void k_glu_dec(QTensor gate, QTensor up, const
     }
     const QAct xt{x.q + (size_t)t * D, x.d + (size_t)t * (D / 32)};
     float acc[8][1] = {};
-    rows_dot_any<1, 8, IQ4_XS, Q6_K, Q3_K, Q2_K>(W, rows, lane, xt, acc);
+    rows_dot_any<1, 8, IQ4_XS, Q3_K, Q2_K>(W, rows, lane, xt, acc);
 #pragma unroll
     for (int i = 0; i < 4; i++) {
         const float v = silu(warp_sum(acc[i][0])) * warp_sum(acc[4 + i][0]);
-        if (lane == 0) act[wave * 4 + i] = v;
+        if (lane == 0) act[0][wave * 4 + i] = v;
     }
     __syncthreads();
     if (wave == 0) {
-        const float a = act[lane], d = warp_max(fabsf(a)) / 127.0f;
+        const float a = act[0][lane], d = warp_max(fabsf(a)) / 127.0f;
         hq.q[(size_t)j * FE + blockIdx.x * 32 + lane] = (int8_t)__float2int_rn(d > 0 ? a / d : 0.0f);
         if (lane == 0) hq.d[((size_t)j * FE + blockIdx.x * 32) / 32] = d;
     }
@@ -737,7 +816,13 @@ __global__ __launch_bounds__(256) void k_down_dec(QTensor down, QTensor sdown, c
     const bool shared = j >= T * TOPK_E;
     const int hs = shared ? 0 : hot_slot[j];
     if (hs == -1 || hs == EMU_PICK || (hs >= 0 && !shared && down.type < 0) || (hs <= -2 && !cdown)) return;
-    if (hs <= -2) { cold_down(cdown, -2 - hs, j, r0, hq, wts, y, tile); return; }
+    if (!shared && hs <= -2) {
+        for (int p = 0; p < j; p++) if (hot_slot[p] == hs) return;
+        int js[8], nj = 0;
+        for (int p = j; p < T * TOPK_E && nj < 8; p++) if (hot_slot[p] == hs) js[nj++] = p;
+        cold_down(cdown, -2 - hs, js, nj, r0, hq, wts, y, tile);
+        return;
+    }
     const int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
     int d0 = 0;
     const QTensor dv = shared ? sdown : down_view(down, hs, d0);
@@ -764,9 +849,10 @@ void moe_dec(const QTensor &gate, const QTensor &up, const QTensor &down, const 
             if (c->gate[g] && c->type[g] != IQ4_XS && c->type[g] != Q3_K && c->type[g] != Q2_K) FAIL("moe_dec: cold gate/up type %d", c->type[g]);
     if (fmt && gate.type != IQ4_XS) FAIL("moe_dec: an expert pool of type %d", gate.type);
     const ColdDec none{};
-    const int picks = T * TOPK_E + (sgate.type >= 0 ? T : 0);
-    k_glu_dec<<<dim3(FE / 32, picks), 256, 0, st>>>(gate, up, fmt, sgate, sup, c ? *c : none, hot_slot, T, x, hq);
-    k_down_dec<<<dim3(D / CD_ROWS, picks), 256, 0, st>>>(down, sdown, c ? c->down : nullptr, hot_slot, T, hq, wts, sg, y);
+    const int gpicks = T * TOPK_E + (sgate.type >= 0 ? 1 : 0);
+    const int dpicks = T * TOPK_E + (sdown.type >= 0 ? T : 0);
+    k_glu_dec<<<dim3(FE / 32, gpicks), 256, 0, st>>>(gate, up, fmt, sgate, sup, c ? *c : none, hot_slot, T, x, hq);
+    k_down_dec<<<dim3(D / CD_ROWS, dpicks), 256, 0, st>>>(down, sdown, c ? c->down : nullptr, hot_slot, T, hq, wts, sg, y);
 }
 void moe_experts_dec(const QTensor &gate, const QTensor &up, const QTensor &down, const uint8_t *fmt, const QTensor &sgate,
                      const QTensor &sup, const QTensor &sdown, const int *hot_slot, int T, QAct x, QAct hq, const float *wts,
