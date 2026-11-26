@@ -273,6 +273,9 @@ void Engine::load(const std::string &path, int max_seqs, size_t reserve_bytes) {
     CK(gpuEventCreateWithFlags(&topk_ready, gpuEventDisableTiming));
     CK(gpuEventCreateWithFlags(&front_ready, gpuEventDisableTiming));
     CK(gpuEventCreateWithFlags(&front_copied, gpuEventDisableTiming));
+#if defined(__HIP_PLATFORM_AMD__)
+    CK(gpuEventCreateWithFlags(&x16_copied, gpuEventDisableTiming));
+#endif
     CK(gpuEventRecord(copied, cst));
 
     struct Up { const GGUFTensor *t; QTensor *q = nullptr; float **f = nullptr; half **h = nullptr; int layer = -1;
@@ -414,6 +417,48 @@ void Engine::load(const std::string &path, int max_seqs, size_t reserve_bytes) {
         const GGUFTensor *te = g.get("token_embd.weight");
         load_total = cold_bytes + vram_bytes + (te ? te->nbytes : 0);
     }
+#if defined(__HIP_PLATFORM_AMD__)
+    const GGUFTensor *embd_t = get("token_embd.weight");
+    if (embd_t->type != Q8_0) FAIL("token embeddings must be Q8_0");
+    {
+        void *host, *devp;
+        CK(gpuMallocMapped(&host, embd_t->nbytes));
+        embd_host = host;
+        CK(gpuHostGetDevicePointer(&devp, host, 0));
+        embd.type = Q8_0; embd.rows = (int)embd_t->ne[1]; embd.cols = (int)embd_t->ne[0]; embd.q = (uint8_t *)devp;
+    }
+    std::thread cold_th[2];
+    if (cold_bytes) {
+        cold_mem = (uint8_t *)os::anon(cold_bytes);
+        if (!cold_mem) FAIL("cannot allocate %.1f GB of system RAM for the experts", cold_bytes / 1e9);
+        os::huge(cold_mem, cold_bytes, true);
+        size_t mid = 0, acc = 0;
+        for (; mid < copies.size() && acc < cold_bytes / 2; mid++) acc += std::get<1>(copies[mid]);
+        cold_th[0] = std::thread([&, mid] {
+            for (size_t i = 0; i < mid; i++) {
+                auto [src, n, off] = copies[i];
+                read_file(g, cold_mem + off, src, n);
+                g.drop(src, n);
+            }
+        });
+        cold_th[1] = std::thread([&, mid] {
+            for (size_t i = mid; i < copies.size(); i++) {
+                auto [src, n, off] = copies[i];
+                read_file(g, cold_mem + off, src, n);
+                g.drop(src, n);
+            }
+            read_file(g, (uint8_t *)embd_host, embd_t->data, embd_t->nbytes);
+            g.drop(embd_t->data, embd_t->nbytes);
+        });
+    } else {
+        read_file(g, (uint8_t *)embd_host, embd_t->data, embd_t->nbytes);
+        g.drop(embd_t->data, embd_t->nbytes);
+    }
+    struct Joiner {
+        std::thread (&th)[2];
+        ~Joiner() { for (auto &t : th) if (t.joinable()) t.join(); }
+    } joiner{cold_th};
+#else
     std::thread cold_th;
     if (cold_bytes) {
         cold_mem = (uint8_t *)os::anon(cold_bytes);
@@ -430,6 +475,7 @@ void Engine::load(const std::string &path, int max_seqs, size_t reserve_bytes) {
         std::thread &th;
         ~Joiner() { if (th.joinable()) th.join(); }
     } joiner{cold_th};
+#endif
 
     constexpr size_t STAGE = 64 << 20;
     uint8_t *pin[2], *dev[2];
@@ -443,6 +489,58 @@ void Engine::load(const std::string &path, int max_seqs, size_t reserve_bytes) {
     int slot = 0;
     size_t total = 0;
     auto fetch = [&](uint8_t *dst, const uint8_t *src, size_t len) { read_file(g, dst, src, len); };
+#if defined(__HIP_PLATFORM_AMD__)
+    struct Pending { size_t off, len; QTensor *q; int64_t b0; int bb; uint8_t *dst; };
+    std::vector<Pending> pend;
+    size_t used = 0;
+    auto flush = [&]() {
+        if (!used) return;
+        CK(gpuMemcpyAsync(dev[slot], pin[slot], used, gpuMemcpyHostToDevice, st));
+        for (const Pending &p : pend) {
+            if (p.q) relayout(*p.q, dev[slot] + p.off, st, p.b0, p.len / p.bb);
+            else CK(gpuMemcpyAsync(p.dst, dev[slot] + p.off, p.len, gpuMemcpyDeviceToDevice, st));
+        }
+        CK(gpuEventRecord(ev[slot], st));
+        slot ^= 1;
+        pend.clear();
+        used = 0;
+    };
+    auto stage_add = [&](const uint8_t *src, size_t len, QTensor *q, int64_t b0, int bb, uint8_t *dst) {
+        const size_t aligned = (used + 15) & ~size_t(15);
+        if (aligned + len > STAGE) flush();
+        if (!used) CK(gpuEventSynchronize(ev[slot]));
+        const size_t at = (used + 15) & ~size_t(15);
+        fetch(pin[slot] + at, src, len);
+        pend.push_back({at, len, q, b0, bb, dst});
+        used = at + len;
+    };
+    for (Up &u : ups) {
+        if (u.q) {
+            int rows, cols; shape(u.t, rows, cols);
+            if (u.b0 < 0) *u.q = make_qtensor(warena, u.t->type, rows, cols);
+            const int bb = qbytes_of(u.t->type);
+            if (!bb) FAIL("unsupported type %d for %s", u.t->type, "tensor");
+            const size_t piece = STAGE / bb * bb;
+            for (size_t off = 0; off < u.t->nbytes; off += piece) {
+                const size_t len = std::min(piece, u.t->nbytes - off);
+                stage_add(u.t->data + off, len, u.q, std::max<int64_t>(u.b0, 0) + off / bb, bb, nullptr);
+            }
+            if (u.q != &pool_gate && u.q != &pool_up && u.q != &pool_down) g.drop(u.t->data, u.t->nbytes);
+            total += u.t->nbytes;
+        } else {
+            uint8_t *d = warena.get(u.t->nbytes);
+            for (size_t off = 0; off < u.t->nbytes; off += STAGE) {
+                const size_t len = std::min(STAGE, u.t->nbytes - off);
+                stage_add(u.t->data + off, len, nullptr, 0, 1, d + off);
+            }
+            g.drop(u.t->data, u.t->nbytes);
+            if (u.f) *u.f = (float *)d;
+            if (u.h) *u.h = (half *)d;
+            total += u.t->nbytes;
+        }
+    }
+    flush();
+#else
     auto put = [&](const uint8_t *src, size_t n, auto &&consume) {
         for (size_t off = 0; off < n; off += STAGE) {
             const size_t len = std::min(STAGE, n - off);
@@ -483,6 +581,7 @@ void Engine::load(const std::string &path, int max_seqs, size_t reserve_bytes) {
             if (u.h) *u.h = (half *)d;
         }
     }
+#endif
     gdn_A = warena.get<float>((size_t)NGDN * GV);
     gdn_dt = warena.get<float>((size_t)NGDN * GV);
     for (int gl = 0; gl < NGDN; gl++) {
@@ -515,6 +614,32 @@ void Engine::load(const std::string &path, int max_seqs, size_t reserve_bytes) {
     for (int i = 0; i < 2; i++) { CK(gpuFreePinned(pin[i])); CK(gpuFree(dev[i])); CK(gpuEventDestroy(ev[i])); }
     const double t_vram = now();
 
+#if defined(__HIP_PLATFORM_AMD__)
+    cold_dev.assign(NL, ColdDec{});
+    const char *hot_names[3] = {"ffn_gate_hot.weight", "ffn_up_hot.weight", "ffn_down_hot.weight"};
+    for (int l = 0; l < NL; l++) {
+        ColdLayer &c = cold[l];
+        if (L[l].n_hot) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            const GGUFTensor *t[3] = {get(p + hot_names[0]), get(p + hot_names[1]), get(p + hot_names[2])};
+            c.gate[2] = t[0]->data; c.up[2] = t[1]->data; c.down2 = t[2]->data;
+            c.type_gu[2] = IQ4_XS; c.row_gu[2] = qrow_bytes(IQ4_XS, D); c.n2 = L[l].n_hot;
+            c.type_dn = IQ4_NL; c.row_dn = qrow_bytes(IQ4_NL, FE);
+        }
+        if (!L[l].n_cold) continue;
+        for (int grp = 0; grp < 2; grp++) {
+            const GGUFTensor *tg = ct[l][2 * grp];
+            if (!tg) continue;
+            c.gate[grp] = cold_mem + coff[l][2 * grp]; c.up[grp] = cold_mem + coff[l][2 * grp + 1];
+            c.type_gu[grp] = tg->type; c.row_gu[grp] = qrow_bytes(tg->type, D);
+        }
+        c.down = cold_mem + coff[l][DN]; c.type_dn = ct[l][DN]->type; c.row_dn = qrow_bytes(c.type_dn, FE);
+        c.n = L[l].n_cold;
+        c.n0 = (int)ct[l][G0]->ne[2];
+        const int n1 = ct[l][G1] ? (int)ct[l][G1]->ne[2] : 0;
+        if (c.n0 + n1 != c.n || c.type_dn != IQ4_NL) FAIL("layer %d: cold experts %d + %d of %d, down type %d", l, c.n0, n1, c.n, c.type_dn);
+    }
+#else
     if (cold_th.joinable()) cold_th.join();
     cold_dev.assign(NL, ColdDec{});
     if (cold_bytes) {
@@ -563,6 +688,7 @@ void Engine::load(const std::string &path, int max_seqs, size_t reserve_bytes) {
         CK(gpuHostGetDevicePointer(&devp, host, 0));
         embd.type = Q8_0; embd.rows = (int)t->ne[1]; embd.cols = (int)t->ne[0]; embd.q = (uint8_t *)devp;
     }
+#endif
     if (!ngram_map) {
         std::string f = g.strs["chrysalisfn.ngram_file"];
         if (f.empty()) FAIL("no n-gram table path in %s", path.c_str());
@@ -608,6 +734,27 @@ void Engine::load(const std::string &path, int max_seqs, size_t reserve_bytes) {
         la_lost = (unsigned *)p; d_la_lost = (unsigned *)dp;
     }
     alloc_buffers(max_seqs);
+#if defined(__HIP_PLATFORM_AMD__)
+    for (auto &t : cold_th) if (t.joinable()) t.join();
+    if (cold_bytes) {
+        void *dp = nullptr;
+        cold_gpu = gpuHostRegister(cold_mem, cold_bytes, gpuHostRegisterMapped) == gpuSuccess && gpuHostGetDevicePointer(&dp, cold_mem, 0) == gpuSuccess;
+        (void)gpuGetLastError();
+        d_cold = cold_gpu ? (uint8_t *)dp : nullptr;
+        for (int l = 0; l < NL; l++) {
+            if (!L[l].n_cold) continue;
+            ColdDec &cd = cold_dev[l];
+            for (int grp = 0; grp < 2; grp++) {
+                const GGUFTensor *tg = ct[l][2 * grp];
+                if (!tg) continue;
+                cd.gate[grp] = d_cold + coff[l][2 * grp]; cd.up[grp] = d_cold + coff[l][2 * grp + 1]; cd.type[grp] = tg->type;
+            }
+            cd.down = d_cold + coff[l][DN];
+            cd.n0 = cold[l].n0;
+        }
+    }
+    const double t_cold = now();
+#endif
 #if !defined(__HIP_PLATFORM_AMD__)
     int spilled_at_load = 0;
     {
@@ -724,7 +871,11 @@ void Engine::load(const std::string &path, int max_seqs, size_t reserve_bytes) {
     if (cold_bytes && cpu.can_emulate() && !xfrac_pinned) {
         const ColdLayer *c0 = nullptr;
         for (const ColdLayer &c : cold) if (c.n) { c0 = &c; break; }
+#if defined(__HIP_PLATFORM_AMD__)
+        const double dma = calibrated ? cal_dma_bw : measure_dma(), gu = 2.0 * FE * c0->row_gu[0], a = gu / (gu + (double)D * c0->row_dn);
+#else
         const double dma = measure_dma(), gu = 2.0 * FE * c0->row_gu[0], a = gu / (gu + (double)D * c0->row_dn);
+#endif
         xfrac = gfrac * (cal_cpu_bw + a * dma) > dma ? (float)std::min(1.0, a * dma / (gfrac * (cal_cpu_bw + a * dma))) : 1.0f;
     }
     free_pages.clear();

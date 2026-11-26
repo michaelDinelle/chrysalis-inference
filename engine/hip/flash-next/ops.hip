@@ -35,22 +35,46 @@ void rmsnorm(const float *x, const float *w, int T, int n, int ldx, int ldo, flo
 }
 
 __global__ void k_swiglu_h(half *g, const half *u, int64_t n) {
-    const int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
-    if (i < n) g[i] = __float2half(silu(__half2float(g[i])) * __half2float(u[i]));
+    const int64_t i = (blockIdx.x * (int64_t)blockDim.x + threadIdx.x) * 8;
+    if (i + 8 <= n) {
+        uint4 gv = *(const uint4 *)(g + i), uv = *(const uint4 *)(u + i);
+        half2 *gh = (half2 *)&gv; const half2 *uh = (const half2 *)&uv;
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            const float2 a = __half22float2(gh[k]), b = __half22float2(uh[k]);
+            gh[k] = __floats2half2_rn(silu(a.x) * b.x, silu(a.y) * b.y);
+        }
+        *(uint4 *)(g + i) = gv;
+    } else {
+        for (int64_t j = i; j < n; j++) g[j] = __float2half(silu(__half2float(g[j])) * __half2float(u[j]));
+    }
 }
 void swiglu_h(half *g, const half *u, int64_t n, hipStream_t st) {
-    k_swiglu_h<<<(n + 255) / 256, 256, 0, st>>>(g, u, n);
+    const int64_t v = (n + 7) / 8;
+    k_swiglu_h<<<(v + 255) / 256, 256, 0, st>>>(g, u, n);
 }
 
 __global__ void k_store_f16(const half *x, int n, float *y, int ldy, int accumulate) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
-    if (i >= n) return;
-    const float v = __half2float(x[(size_t)t * n + i]);
-    float *o = y + (size_t)t * ldy + i;
-    *o = accumulate ? *o + v : v;
+    const int i = (blockIdx.x * blockDim.x + threadIdx.x) * 4, t = blockIdx.y;
+    if (i + 4 <= n && ((i | n | ldy) & 3) == 0) {
+        const uint2 xv = *(const uint2 *)(x + (size_t)t * n + i);
+        const half2 *xh = (const half2 *)&xv;
+        const float2 a = __half22float2(xh[0]), b = __half22float2(xh[1]);
+        float4 *o = (float4 *)(y + (size_t)t * ldy + i);
+        if (accumulate) {
+            const float4 p = *o;
+            *o = make_float4(p.x + a.x, p.y + a.y, p.z + b.x, p.w + b.y);
+        } else *o = make_float4(a.x, a.y, b.x, b.y);
+    } else {
+        for (int j = i; j < min(n, i + 4); j++) {
+            const float v = __half2float(x[(size_t)t * n + j]);
+            float *o = y + (size_t)t * ldy + j;
+            *o = accumulate ? *o + v : v;
+        }
+    }
 }
 void store_f16(const half *x, int n, int T, float *y, int ldy, bool accumulate, hipStream_t st) {
-    k_store_f16<<<dim3((n + 255) / 256, T), 256, 0, st>>>(x, n, y, ldy, accumulate);
+    k_store_f16<<<dim3(((n + 3) / 4 + 255) / 256, T), 256, 0, st>>>(x, n, y, ldy, accumulate);
 }
 
 
@@ -173,15 +197,14 @@ void argmax(const float *logits, int T, int n, int ld, int *out, hipStream_t st)
 }
 
 
-__global__ void k_hc_init(const float *x, float *res) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
-    if (i >= D) return;
-    const float v = x[(size_t)t * D + i];
+__global__ __launch_bounds__(128) void k_hc_init(const float *x, float *res) {
+    const int i = (blockIdx.x * 128 + threadIdx.x) * 4, t = blockIdx.y;
+    const float4 v = *(const float4 *)(x + (size_t)t * D + i);
 #pragma unroll
-    for (int s = 0; s < HC; s++) res[((size_t)t * HC + s) * D + i] = v;
+    for (int s = 0; s < HC; s++) *(float4 *)(res + ((size_t)t * HC + s) * D + i) = v;
 }
 void hc_init(const float *x, float *res, int T, hipStream_t st) {
-    k_hc_init<<<dim3(D / 256, T), 256, 0, st>>>(x, res);
+    k_hc_init<<<dim3(D / 512, T), 128, 0, st>>>(x, res);
 }
 
 __global__ __launch_bounds__(256) void k_hc_norm(const float *res, const float *gamma, float *of, half *oh, QAct oq) {
@@ -222,38 +245,63 @@ void hc_lo(float *lo, int T, half *oh, QAct oq, hipStream_t st) {
 }
 
 __global__ __launch_bounds__(256) void k_hc_mix(const float *xn, const float *gate, float *of, half *oh, QAct oq) {
-    const int i = blockIdx.x * 256 + threadIdx.x, t = blockIdx.y;
-    float v = 0;
-#pragma unroll
-    for (int s = 0; s < HC; s++) {
-        const size_t j = ((size_t)t * HC + s) * D + i;
-        v += xn[j] * sigmoid(gate[j]);
-    }
-    v *= 1.0f / HC;
-    const size_t o = (size_t)t * D + i;
-    if (of) of[o] = v;
-    if (oh) oh[o] = __float2half(v);
     if (oq.q) {
+        const int i = blockIdx.x * 256 + threadIdx.x, t = blockIdx.y;
+        float v = 0;
+#pragma unroll
+        for (int s = 0; s < HC; s++) {
+            const size_t j = ((size_t)t * HC + s) * D + i;
+            v += xn[j] * sigmoid(gate[j]);
+        }
+        v *= 1.0f / HC;
+        const size_t o = (size_t)t * D + i;
+        if (of) of[o] = v;
+        if (oh) oh[o] = __float2half(v);
         const float d = warp_max(fabsf(v)) / 127.0f;
         oq.q[o] = (int8_t)__float2int_rn(d > 0 ? v / d : 0.0f);
         if ((threadIdx.x & 31) == 0) oq.d[o / 32] = d;
+        return;
+    }
+    const int i = (blockIdx.x * 128 + threadIdx.x) * 4, t = blockIdx.y;
+    float4 v = {0, 0, 0, 0};
+#pragma unroll
+    for (int s = 0; s < HC; s++) {
+        const size_t j = ((size_t)t * HC + s) * D + i;
+        const float4 x = *(const float4 *)(xn + j), g = *(const float4 *)(gate + j);
+        v.x += x.x * sigmoid(g.x); v.y += x.y * sigmoid(g.y);
+        v.z += x.z * sigmoid(g.z); v.w += x.w * sigmoid(g.w);
+    }
+    v.x *= 1.0f / HC; v.y *= 1.0f / HC; v.z *= 1.0f / HC; v.w *= 1.0f / HC;
+    const size_t o = (size_t)t * D + i;
+    if (of) *(float4 *)(of + o) = v;
+    if (oh) {
+        half2 h[2] = {__floats2half2_rn(v.x, v.y), __floats2half2_rn(v.z, v.w)};
+        *(uint2 *)(oh + o) = *(const uint2 *)h;
     }
 }
 void hc_mix(const float *xn, const float *gate, int T, float *of, half *oh, QAct oq, hipStream_t st) {
-    k_hc_mix<<<dim3(D / 256, T), 256, 0, st>>>(xn, gate, of, oh, oq);
+    if (oq.q) k_hc_mix<<<dim3(D / 256, T), 256, 0, st>>>(xn, gate, of, oh, oq);
+    else k_hc_mix<<<dim3(D / 512, T), 128, 0, st>>>(xn, gate, of, oh, oq);
 }
 
-__global__ __launch_bounds__(256) void k_hc_combine(float *res, const float *inject, const float *out, const float *out2, int ld_inject) {
-    const int i = blockIdx.x * 256 + threadIdx.x, t = blockIdx.y;
-    const float o = out[(size_t)t * D + i] + (out2 ? out2[(size_t)t * D + i] : 0.0f);
+__global__ __launch_bounds__(128) void k_hc_combine(float *res, const float *inject, const float *out, const float *out2, int ld_inject) {
+    const int i = (blockIdx.x * 128 + threadIdx.x) * 4, t = blockIdx.y;
+    float4 o = *(const float4 *)(out + (size_t)t * D + i);
+    if (out2) {
+        const float4 o2 = *(const float4 *)(out2 + (size_t)t * D + i);
+        o.x += o2.x; o.y += o2.y; o.z += o2.z; o.w += o2.w;
+    }
 #pragma unroll
     for (int s = 0; s < HC; s++) {
         const float w = 2.0f * sigmoid(inject[(size_t)t * ld_inject + s] * (1.0f / HC));
-        res[((size_t)t * HC + s) * D + i] += w * o;
+        float4 *rp = (float4 *)(res + ((size_t)t * HC + s) * D + i);
+        float4 r = *rp;
+        r.x += w * o.x; r.y += w * o.y; r.z += w * o.z; r.w += w * o.w;
+        *rp = r;
     }
 }
 void hc_combine(float *res, const float *inject, int ld_inject, const float *out, const float *out2, int T, hipStream_t st) {
-    k_hc_combine<<<dim3(D / 256, T), 256, 0, st>>>(res, inject, out, out2, ld_inject);
+    k_hc_combine<<<dim3(D / 512, T), 128, 0, st>>>(res, inject, out, out2, ld_inject);
 }
 
 __global__ __launch_bounds__(256) void k_mtp_pack(const float *e, const float *xn, float *out, half *out_h) {

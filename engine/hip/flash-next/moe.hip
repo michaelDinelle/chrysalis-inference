@@ -272,33 +272,42 @@ void route_many(const float *logits, const float *wsg, const float *x, int T, in
     k_shared_gate<<<T, 32, 0, st>>>(wsg, x, sg);
 }
 
-__global__ void k_gather_rows(const half *src, const int *idx, half *dst) {
-    const int i = blockIdx.y, c = blockIdx.x * 256 + threadIdx.x;
-    dst[(size_t)i * D + c] = src[(size_t)idx[i] * D + c];
+__global__ __launch_bounds__(320) void k_gather_rows(const half *src, const int *idx, half *dst) {
+    const int i = blockIdx.x, c = threadIdx.x;
+    ((uint4 *)(dst + (size_t)i * D))[c] = ((const uint4 *)(src + (size_t)idx[i] * D))[c];
 }
 void gather_rows(const half *src, const int *idx, int n, half *dst, hipStream_t st) {
-    if (n) k_gather_rows<<<dim3(D / 256, n), 256, 0, st>>>(src, idx, dst);
+    if (n) k_gather_rows<<<n, D / 8, 0, st>>>(src, idx, dst);
 }
 
-__global__ __launch_bounds__(256) void k_moe_shared(const float *shared, const float *sg, float *moe) {
-    const int i = blockIdx.x * 256 + threadIdx.x, t = blockIdx.y;
-    moe[(size_t)t * D + i] = sg[t] * shared[(size_t)t * D + i];
+__global__ __launch_bounds__(128) void k_moe_shared(const float *shared, const float *sg, float *moe) {
+    const int i = (blockIdx.x * 128 + threadIdx.x) * 4, t = blockIdx.y;
+    const float g = sg[t];
+    const float4 s = *(const float4 *)(shared + (size_t)t * D + i);
+    *(float4 *)(moe + (size_t)t * D + i) = make_float4(g * s.x, g * s.y, g * s.z, g * s.w);
 }
 void moe_shared(const float *shared, const float *sg, int T, float *moe, hipStream_t st) {
-    k_moe_shared<<<dim3(D / 256, T), 256, 0, st>>>(shared, sg, moe);
+    k_moe_shared<<<dim3(D / 512, T), 128, 0, st>>>(shared, sg, moe);
 }
 
-__global__ __launch_bounds__(256) void k_moe_accum(const half *Y, const int *pos, int p0, int p1, const int *toks, float *moe) {
-    const int i = blockIdx.x * 256 + threadIdx.x, t = toks[blockIdx.y];
-    float s = 0;
+__global__ __launch_bounds__(128) void k_moe_accum(const half *Y, const int *pos, int p0, int p1, const int *toks, float *moe) {
+    const int i = (blockIdx.x * 128 + threadIdx.x) * 4, t = toks[blockIdx.y];
+    float4 s = {0, 0, 0, 0};
 #pragma unroll
     for (int k = 0; k < TOPK_E; k++) {
         const int q = pos[t * TOPK_E + k];
-        if (q >= p0 && q < p1) s += __half2float(Y[(size_t)(q - p0) * D + i]);
+        if (q >= p0 && q < p1) {
+            const uint2 yv = *(const uint2 *)(Y + (size_t)(q - p0) * D + i);
+            const half2 *yh = (const half2 *)&yv;
+            const float2 a = __half22float2(yh[0]), b = __half22float2(yh[1]);
+            s.x += a.x; s.y += a.y; s.z += b.x; s.w += b.y;
+        }
     }
-    moe[(size_t)t * D + i] += s;
+    float4 *m = (float4 *)(moe + (size_t)t * D + i);
+    const float4 prev = *m;
+    *m = make_float4(prev.x + s.x, prev.y + s.y, prev.z + s.z, prev.w + s.w);
 }
 void moe_accum(const half *Y, const int *pos, int p0, int p1, const int *toks, int ntok, float *moe, hipStream_t st) {
-    if (ntok) k_moe_accum<<<dim3(D / 256, ntok), 256, 0, st>>>(Y, pos, p0, p1, toks, moe);
+    if (ntok) k_moe_accum<<<dim3(D / 512, ntok), 128, 0, st>>>(Y, pos, p0, p1, toks, moe);
 }
 

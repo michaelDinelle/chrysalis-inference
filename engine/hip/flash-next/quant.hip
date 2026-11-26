@@ -439,7 +439,7 @@ __global__ __launch_bounds__(128) void k_gemm_q(QTensor W, const half *x, int ld
     f8 acc[2][NT] = {};
     for (int sb = wave * nsb / 4; sb < sb1; sb++) {
         const SbScales s0 = sb_scales<QT>(W, row0 + r, sb), s1 = sb_scales<QT>(W, row0 + 16 + r, sb);
-#pragma unroll
+#pragma unroll 1
         for (int c = 0; c < 4; c++) {
             int2 q0[4], q1[4]; int f[4];
             frags<QT>(W, row0 + r, sb, c, hf, q0, f);

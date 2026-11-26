@@ -208,6 +208,9 @@ struct Engine {
     }
     gpuEvent_t staged, copied, topk_ready;
     gpuEvent_t front_ready, front_copied;
+#if defined(__HIP_PLATFORM_AMD__)
+    gpuEvent_t x16_copied;
+#endif
     uint8_t *stage_state = nullptr;
     gpublasLtHandle_t lt = nullptr;
     void *lt_ws = nullptr;

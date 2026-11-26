@@ -531,7 +531,15 @@ void Engine::moe_front(const Layer &w, int n, int c0) {
     CK(gpuStreamWaitEvent(cst, front_ready, 0));
     CK(gpuMemcpyAsync(b.h_ids + (size_t)c0 * TOPK_E, b.idsT + (size_t)c0 * TOPK_E, (size_t)n * TOPK_E * 4, gpuMemcpyDeviceToHost, cst));
     CK(gpuMemcpyAsync(b.h_wts + (size_t)c0 * TOPK_E, b.wtsT + (size_t)c0 * TOPK_E, (size_t)n * TOPK_E * 4, gpuMemcpyDeviceToHost, cst));
+#if defined(__HIP_PLATFORM_AMD__)
+    CK(gpuEventRecord(front_copied, cst));
+    if (&w != &M) {
+        CK(gpuMemcpyAsync(b.h_x16 + (size_t)c0 * D, x, (size_t)n * D * 2, gpuMemcpyDeviceToHost, cst));
+        CK(gpuEventRecord(x16_copied, cst));
+    }
+#else
     if (&w != &M) CK(gpuMemcpyAsync(b.h_x16 + (size_t)c0 * D, x, (size_t)n * D * 2, gpuMemcpyDeviceToHost, cst));
+#endif
     half *g = b.att_h, *u = b.att_h + (size_t)n * FS;
     linear(w.sh_gate, n, NO_Q, x, D, g, FS, GEMV_STORE, true);
     linear(w.sh_up, n, NO_Q, x, D, u, FS, GEMV_STORE, true);
@@ -542,7 +550,9 @@ void Engine::moe_front(const Layer &w, int n, int c0) {
 
 void Engine::moe_back(const Layer &w, int layer, int T) {
     const int N = T * TOPK_E, P = smax;
+#if !defined(__HIP_PLATFORM_AMD__)
     CK(gpuEventRecord(front_copied, cst));
+#endif
     CK(gpuEventSynchronize(front_copied));
     const std::vector<int> &slot_of = w.slot_h;
     std::vector<int> cnt(NE, 0);
@@ -630,6 +640,9 @@ void Engine::moe_back(const Layer &w, int layer, int T) {
     const int pc0 = cpu_cold.empty() ? N : off[cpu_cold[0]];
     if (!cpu_cold.empty()) { Range r{pc0, N, 0, 0}; close_range(r); }
     if (!cpu_cold.empty()) {
+#if defined(__HIP_PLATFORM_AMD__)
+        CK(gpuEventSynchronize(x16_copied));
+#endif
         j_slot.clear(); j_first.assign(1, 0);
         j_tok.assign(b.h_tok + pc0, b.h_tok + N); j_w.assign(b.h_entw + pc0, b.h_entw + N);
         for (int e : cpu_cold) { j_slot.push_back(cslot(e)); j_first.push_back(off[e] - pc0 + cnt[e]); }
