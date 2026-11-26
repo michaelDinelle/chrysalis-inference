@@ -251,6 +251,27 @@ void Engine::load(const std::string &path, int max_seqs, size_t reserve_bytes) {
 
 #if defined(__HIP_PLATFORM_AMD__)
     std::atomic<size_t> disk_bytes{0};
+    std::atomic<bool> gpu_ready{false};
+    std::atomic<size_t> pre_off{(size_t)(jobs.front().t->data - g.base)};
+    const size_t pre_end = (size_t)(jobs.back().t->data - g.base) + jobs.back().t->nbytes;
+    std::vector<std::thread> pre;
+    for (int w = 0; w < 2; w++) pre.emplace_back([&] {
+        constexpr size_t CHUNK = 4 << 20;
+        const os::File fd = os::open_read(path.c_str());
+        uint8_t *tmp = (uint8_t *)os::aligned(4096, CHUNK);
+        while (!gpu_ready.load(std::memory_order_acquire)) {
+            const size_t o = pre_off.fetch_add(CHUNK, std::memory_order_relaxed);
+            if (o >= pre_end) break;
+            const size_t want = std::min(CHUNK, pre_end - o);
+            for (size_t got = 0; got < want;) {
+                const int64_t r = os::read_at(fd, tmp + got, want - got, o + got);
+                if (r <= 0) break;
+                got += (size_t)r;
+            }
+        }
+        os::aligned_free(tmp);
+        os::close(fd);
+    });
     CK(hipInit(0));
     CK(gpuSetDevice(0));
     CK(gpuFree(nullptr));
@@ -262,11 +283,13 @@ void Engine::load(const std::string &path, int max_seqs, size_t reserve_bytes) {
     else CK(gpuHostMalloc(&ring, RING));
     std::vector<gpuEvent_t> done(n);
     for (gpuEvent_t &e : done) CK(gpuEventCreateWithFlags(&e, gpuEventDisableTiming));
+    gpu_ready.store(true, std::memory_order_release);
+    for (std::thread &t : pre) t.join();
 
-    std::atomic<int> next{0}, submitted{0};
+    std::atomic<int> next{0}, submitted{0}, embd_alloc{0};
     std::vector<std::atomic<uint8_t>> filled(n);
     std::vector<std::thread> writers;
-    for (int w = 0; w < 4; w++) writers.emplace_back([&] {
+    for (int w = 0; w < 4; w++) writers.emplace_back([&, w] {
         constexpr size_t CHUNK = 4 << 20;
         const os::File fd = os::open_read(path.c_str());
         uint8_t *tmp = (uint8_t *)os::aligned(4096, CHUNK);
@@ -295,9 +318,26 @@ void Engine::load(const std::string &path, int max_seqs, size_t reserve_bytes) {
                 os::forget(fd, foff, pc.len);
             } else {
                 stream_copy(ring + pc.ring, src, pc.len);
+                os::forget(fd, foff, pc.len);
             }
             publish(filled[i], (uint8_t)1);
         }
+        wait_for(embd_alloc, 1);
+        const size_t nb = (size_t)embd.rows * embd.cols / 256;
+        const size_t b0 = nb * w / 4, b1 = nb * (w + 1) / 4;
+        constexpr size_t ECHUNK = CHUNK / 136;
+        for (size_t b = b0; b < b1; b += ECHUNK) {
+            const size_t m = std::min(ECHUNK, b1 - b);
+            if (os::read_at(fd, tmp, m * 136, embd_offset + b * 136) != (int64_t)(m * 136)) FAIL("cannot read the token embeddings");
+            for (size_t k = 0; k < m; k++) {
+                const uint8_t *blk = tmp + k * 136;
+                memcpy((uint8_t *)embd.d + (b + k) * 2, blk, 2);
+                memcpy((uint8_t *)embd.sh + (b + k) * 2, blk + 2, 2);
+                memcpy(embd.sc + (b + k) * 4, blk + 4, 4);
+                memcpy(embd.q + (b + k) * 128, blk + 8, 128);
+            }
+        }
+        os::forget(fd, embd_offset + b0 * 136, (b1 - b0) * 136);
         os::aligned_free(tmp);
         os::close(fd);
     });
@@ -388,6 +428,23 @@ void Engine::load(const std::string &path, int max_seqs, size_t reserve_bytes) {
             add_kv_memory(kv, pages * KV_PAGE);
             left -= pages;
         }
+#if defined(__HIP_PLATFORM_AMD__)
+        embd.rows = std::min(embd.rows, DRAFT_VOCAB);
+        embd_fd = os::open_read(model_path.c_str());
+        if (embd_fd == os::NO_FILE) FAIL("cannot open %s", model_path.c_str());
+        const size_t hi_n = (size_t)(VOCAB - embd.rows);
+        CK(gpuHostMalloc(&embd_hi.map, hi_n * 4));
+        memset(embd_hi.map, 0xff, hi_n * 4);
+        CK(gpuHostMalloc(&embd_hi.chunks, 1024 * sizeof(uint8_t *)));
+        memset(embd_hi.chunks, 0, 1024 * sizeof(uint8_t *));
+        const size_t ne = (size_t)embd.rows * embd.cols, nb = ne / 256;
+        CK(gpuHostMalloc(&embd.q, ne / 2)); CK(gpuHostMalloc(&embd.sc, ne / 64));
+        CK(gpuHostMalloc(&embd.sh, nb * 2)); CK(gpuHostMalloc(&embd.d, nb * 2));
+        publish(embd_alloc, 1);
+        snaps.resize(std::max<size_t>(snaps.size(), 2));
+        for (Snap &sn : snaps)
+            if (!sn.host) CK(gpuHostMalloc(&sn.host, state_bytes()));
+#endif
     });
 
     for (int i = 0; i < n; i++) {
@@ -512,20 +569,28 @@ void Engine::embd_ensure(const int *tokens, int n) {
 #endif
 
 void Engine::warmup() {
+#if defined(__HIP_PLATFORM_AMD__)
+    if (lt) return;
+    load_phase = 2;
+    struct Done { ~Done() { load_phase = 3; } } done_;
+    const double t0 = now();
+    std::thread lt_th([&] { gpublasLtCreate(&lt); });
+    int id = seq_new();
+    const bool borrowed = id < 0;
+    if (borrowed) id = 0;
+    const std::vector<int> toks(9, 0);
+    prefill(id, toks.data(), nullptr, 1);
+    prefill(id, toks.data(), nullptr, 9);
+    if (borrowed) seq_truncate(id, 0);
+    else seq_free(id);
+    CK(gpuStreamSynchronize(st));
+    lt_th.join();
+    fprintf(stderr, "chrysalis: warmed up in %.2f s\n", now() - t0);
+#else
     if (embd.q) return;
     load_phase = 2;
     struct Done { ~Done() { load_phase = 3; } } done_;
     const double t0 = now();
-#if defined(__HIP_PLATFORM_AMD__)
-    embd.rows = std::min(embd.rows, DRAFT_VOCAB);
-    embd_fd = os::open_read(model_path.c_str());
-    if (embd_fd == os::NO_FILE) FAIL("cannot open %s", model_path.c_str());
-    const size_t hi_n = (size_t)(VOCAB - embd.rows);
-    CK(gpuHostMalloc(&embd_hi.map, hi_n * 4));
-    memset(embd_hi.map, 0xff, hi_n * 4);
-    CK(gpuHostMalloc(&embd_hi.chunks, 1024 * sizeof(uint8_t *)));
-    memset(embd_hi.chunks, 0, 1024 * sizeof(uint8_t *));
-#endif
     const size_t ne = (size_t)embd.rows * embd.cols, nb = ne / 256;
     CK(gpuHostMalloc(&embd.q, ne / 2)); CK(gpuHostMalloc(&embd.sc, ne / 64));
     CK(gpuHostMalloc(&embd.sh, nb * 2)); CK(gpuHostMalloc(&embd.d, nb * 2));
@@ -547,24 +612,13 @@ void Engine::warmup() {
                 memcpy(embd.q + (b + k) * 128, blk + 8, 128);
             }
         }
-#if defined(__HIP_PLATFORM_AMD__)
-        os::forget(fd, embd_offset + b0 * 136, (b1 - b0) * 136);
-#endif
         os::close(fd);
     });
-#if defined(__HIP_PLATFORM_AMD__)
-    snaps.resize(std::max<size_t>(snaps.size(), 2));
-    for (Snap &sn : snaps)
-        if (!sn.host) CK(gpuHostMalloc(&sn.host, state_bytes()));
-    if (!lt) gpublasLtCreate(&lt);
-    for (std::thread &t : th) t.join();
-#else
     snaps.resize(std::max<size_t>(snaps.size(), 8));
     for (Snap &sn : snaps)
         if (!sn.host) CK(gpuHostMalloc(&sn.host, state_bytes()));
     for (std::thread &t : th) t.join();
     if (!lt) gpublasLtCreate(&lt);
-#endif
     int id = seq_new();
     const bool borrowed = id < 0;
     if (borrowed) id = 0;
@@ -575,6 +629,7 @@ void Engine::warmup() {
     else seq_free(id);
     CK(gpuStreamSynchronize(st));
     fprintf(stderr, "chrysalis: warmed up in %.2f s\n", now() - t0);
+#endif
 }
 
 #if !defined(__HIP_PLATFORM_AMD__)

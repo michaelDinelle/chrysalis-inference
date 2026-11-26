@@ -268,7 +268,7 @@ __device__ __forceinline__ void rows_staged(const QTensor &W, int row0, bool liv
         const int buf = s & 1, nch = min(32 * P, (K - s * 32 * CW * P) / CW);
         __syncthreads();
         if (s + 1 < nslab) stage<T, CW, P>(S, buf ^ 1, x, K, s + 1);
-#pragma unroll
+#pragma unroll 1
         for (int p = 0; p < P; p++) {
             const int c = p * 32 + lane;
             if (live && c < nch) {
@@ -498,13 +498,13 @@ __global__ void k_dequant(QTensor W, half *out, int64_t nchunks) {
         const int8_t *q = (const int8_t *)W.q + (size_t)row * K + c * 32;
         const float dw = __half2float(W.d[ch]);
         half *o = out + (size_t)row * K + c * 32;
-        store16(o, *(const int4 *)q, dw);
-        store16(o + 16, *(const int4 *)(q + 16), dw);
+        store16(o, ld16_nt(q), dw);
+        store16(o + 16, ld16_nt(q + 16), dw);
     } else if (W.type == IQ4_XS) {
         const int row = ch / (K / 32), c = ch % (K / 32), sb = c >> 3, ib = c & 7;
         const size_t gsb = (size_t)row * (K / 256) + sb;
         const float dl = __half2float(W.d[gsb]) * iq4_scale(W, gsb, ib);
-        const int4 w = *(const int4 *)(W.q + (size_t)row * (K / 2) + sb * 128 + ib * 16);
+        const int4 w = ld16_nt(W.q + (size_t)row * (K / 2) + sb * 128 + ib * 16);
         const int2 p0 = iq4_lookup(w.x), p1 = iq4_lookup(w.y), p2 = iq4_lookup(w.z), p3 = iq4_lookup(w.w);
         half *o = out + (size_t)row * K + c * 32;
         store16(o, make_int4(p0.x, p1.x, p2.x, p3.x), dl);
@@ -513,8 +513,8 @@ __global__ void k_dequant(QTensor W, half *out, int64_t nchunks) {
         const int row = ch / (K / 64), c64 = ch % (K / 64), sb = c64 >> 2, h = (c64 >> 1) & 1, c = c64 & 1;
         const size_t gsb = (size_t)row * (K / 256) + sb;
         const uint8_t *ql = W.q + (size_t)row * (K / 2) + sb * 128 + h * 64 + c * 16;
-        const int4 A = *(const int4 *)ql, B = *(const int4 *)(ql + 32);
-        const int4 H = *(const int4 *)(W.qh + (size_t)row * (K / 4) + sb * 64 + h * 32 + c * 16);
+        const int4 A = ld16_nt(ql), B = ld16_nt(ql + 32);
+        const int4 H = ld16_nt(W.qh + (size_t)row * (K / 4) + sb * 64 + h * 32 + c * 16);
         const int8_t *sc = (const int8_t *)W.sc + gsb * 16 + h * 8 + c;
         const float dd = __half2float(W.d[gsb]);
         half *o = out + (size_t)row * K + sb * 256 + h * 128 + c * 16;

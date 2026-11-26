@@ -637,6 +637,21 @@ void Engine::prefill(int id, const int *tokens, const int *pos3, int n) {
         }
     }
     s.pending = -1;
+#if defined(__HIP_PLATFORM_AMD__)
+    struct PfGraph {
+        hipGraphExec_t ge[2] = {};
+        hipEvent_t ev[2] = {};
+        int slot = 0;
+        hipStream_t st;
+        ~PfGraph() {
+            (void)hipStreamSynchronize(st);
+            for (int k = 0; k < 2; k++) {
+                if (ge[k]) (void)hipGraphExecDestroy(ge[k]);
+                if (ev[k]) (void)hipEventDestroy(ev[k]);
+            }
+        }
+    } pfg{{}, {}, 0, st};
+#endif
     for (int done = 0; done < n;) {
         const int T = std::min(umax, n - done);
 #if defined(__HIP_PLATFORM_AMD__)
@@ -647,8 +662,45 @@ void Engine::prefill(int id, const int *tokens, const int *pos3, int n) {
         if (img) CK(gpuMemcpyAsync(b.img, rows.data() + done, T * sizeof(half *), gpuMemcpyHostToDevice, st));
         if (pos3) CK(gpuMemcpyAsync(b.rpos, pos3 + (size_t)done * 3, T * 12, gpuMemcpyHostToDevice, st));
         const int rope0 = s.pos;
+#if defined(__HIP_PLATFORM_AMD__)
+        const bool graph = T > GEMM_Q_MAX;
+        if (graph) {
+            settle(s);
+            ensure_pages(s, s.n + T, s.n);
+            const int Tp = std::min(umax, (T + 63) / 64 * 64);
+            lt_plan(QKV, D, Tp, D, QKV, false, b.deq, b.hh, b.gemm16);
+            lt_plan(GV * GD, D, Tp, D, GV * GD, false, b.deq, b.hh, b.gemm16);
+            lt_plan(2 * GV, D, Tp, D, 2 * GV, true, (const half *)L[0].ab.f, b.hh, b.k);
+            lt_plan(D, GV * GD, Tp, GV * GD, D, false, b.deq, b.mix, b.gemm16);
+            lt_plan(2 * NH * HD, D, Tp, D, 2 * NH * HD, false, b.deq, b.hh, b.gemm16);
+            lt_plan(NKV * HD, D, Tp, D, NKV * HD, false, b.deq, b.hh, b.gemm16);
+            lt_plan(FF, D, Tp, D, FF, false, b.deq, b.hh, b.ffn_g);
+            lt_plan(D, FF, Tp, FF, D, false, b.deq, b.ffn_g, b.gemm16);
+            lt_plan(D, 2 * D, Tp, 2 * D, D, false, b.deq, b.hh, b.gemm16);
+            CK(hipStreamBeginCapture(st, hipStreamCaptureModeThreadLocal));
+        }
+#endif
         forward(s, T, false, rope0, pos3, img);
         mtp_catch_up(s, T, s.n, rope0, pos3, img);
+#if defined(__HIP_PLATFORM_AMD__)
+        if (graph) {
+            hipGraph_t gr;
+            hipGraphExec_t ge;
+            CK(hipStreamEndCapture(st, &gr));
+            CK(hipGraphInstantiate(&ge, gr, nullptr, nullptr, 0));
+            CK(hipGraphDestroy(gr));
+            const int sl = pfg.slot++ & 1;
+            if (pfg.ge[sl]) {
+                CK(hipEventSynchronize(pfg.ev[sl]));
+                CK(hipGraphExecDestroy(pfg.ge[sl]));
+                pfg.ge[sl] = nullptr;
+            }
+            if (!pfg.ev[sl]) CK(hipEventCreateWithFlags(&pfg.ev[sl], hipEventDisableTiming));
+            CK(hipGraphLaunch(ge, st));
+            CK(hipEventRecord(pfg.ev[sl], st));
+            pfg.ge[sl] = ge;
+        }
+#endif
         if (done + T == n) {
             quant_act(b.hfin + (size_t)(T - 1) * D, D, b.hq, st);
             lm_head(b.hq, 1, VOCAB);
