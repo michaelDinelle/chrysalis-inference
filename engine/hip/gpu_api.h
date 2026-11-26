@@ -1,5 +1,9 @@
 #pragma once
 #include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#if !defined(__HIPCC__) && defined(__noinline__)
+#undef __noinline__
+#endif
 #define gpuDeviceReset hipDeviceReset
 #define gpuDeviceSynchronize hipDeviceSynchronize
 #define gpuError_t hipError_t
@@ -44,7 +48,6 @@
 #define gpuMallocCoherent(pp, n) hipHostMalloc(pp, n, hipHostMallocCoherent | hipHostMallocMapped)
 #define gpuBlasLtCreate hipblasLtCreate
 #define gpuBlasLtDestroy hipblasLtDestroy
-#include <hip/hip_fp16.h>
 #define GPU_ERROR_FORMAT "HIP error '%s' at %s:%d"
 #define gpuAlloc(p, n) CK(hipMalloc(p, n))
 #define gpuFreeHost hipHostFree

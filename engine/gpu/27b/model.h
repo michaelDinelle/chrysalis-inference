@@ -90,6 +90,9 @@ struct Engine {
     std::vector<Seq> seqs;
     std::vector<int> page_ref;
     struct Snap { bool used = false; int n = 0, pos = 0; std::vector<int> pages; void *host = nullptr;
+#if defined(__HIP_PLATFORM_AMD__)
+                  size_t cap = 0; bool raw = false;
+#endif
                   std::vector<float> top_v; std::vector<int> top_i; };
     std::vector<Snap> snaps;
     uint32_t *d_mask = nullptr;

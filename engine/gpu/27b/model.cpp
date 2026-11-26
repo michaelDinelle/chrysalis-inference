@@ -1,6 +1,8 @@
 #include "model.h"
 #if defined(__HIP_PLATFORM_AMD__)
 #include "../gpu.h"
+#include <atomic>
+#include <thread>
 #endif
 #include "../../gguf.h"
 #include "gpu_api.h"
@@ -99,13 +101,73 @@ void Engine::ensure_pages(Seq &s, int n_tokens, int from) {
 }
 
 
+#if defined(__HIP_PLATFORM_AMD__)
+static void ssm_pack_head(const uint32_t *src, uint32_t *body, std::vector<uint8_t> &esc, uint8_t &base_out) {
+    uint32_t tot = 0;
+    for (int i = 0; i < 256; i++) tot += (src[i * 64 + ((i * 5) & 63)] >> 23) & 0xffu;
+    const int bi = ((int)(tot + 128u) >> 8) - 8;
+    const uint32_t ub = (uint32_t)(bi < 0 ? 0 : bi > 241 ? 241 : bi);
+    base_out = (uint8_t)ub;
+    for (int g = 0; g < SSM_H / 8; g++) {
+        const uint32_t *u = src + g * 8;
+        uint32_t sm[8], nib = 0;
+        for (int k = 0; k < 8; k++) {
+            const uint32_t e = (u[k] >> 23) & 0xffu;
+            sm[k] = ((u[k] >> 8) & 0x800000u) | (u[k] & 0x7fffffu);
+            const uint32_t d = e - ub;
+            const uint32_t code = d < 15u ? d : 15u;
+            nib |= code << (4 * k);
+            if (code == 15u) esc.push_back((uint8_t)e);
+        }
+        uint32_t *p = body + g * 7;
+        p[0] = sm[0] | (sm[1] << 24);
+        p[1] = (sm[1] >> 8) | (sm[2] << 16);
+        p[2] = (sm[2] >> 16) | (sm[3] << 8);
+        p[3] = sm[4] | (sm[5] << 24);
+        p[4] = (sm[5] >> 8) | (sm[6] << 16);
+        p[5] = (sm[6] >> 16) | (sm[7] << 8);
+        p[6] = nib;
+    }
+}
+
+static void ssm_unpack_head(const uint32_t *body, const uint8_t *esc, uint8_t base, uint32_t *dst) {
+    const uint32_t ub = base;
+    size_t ep = 0;
+    for (int g = 0; g < SSM_H / 8; g++) {
+        const uint32_t *p = body + g * 7;
+        const uint32_t p0 = p[0], p1 = p[1], p2 = p[2], p3 = p[3], p4 = p[4], p5 = p[5], nib = p[6];
+        const uint32_t sm[8] = {
+            p0 & 0xffffffu,
+            (p0 >> 24) | ((p1 & 0xffffu) << 8),
+            (p1 >> 16) | ((p2 & 0xffu) << 16),
+            p2 >> 8,
+            p3 & 0xffffffu,
+            (p3 >> 24) | ((p4 & 0xffffu) << 8),
+            (p4 >> 16) | ((p5 & 0xffu) << 16),
+            p5 >> 8
+        };
+        uint32_t *u = dst + g * 8;
+        for (int k = 0; k < 8; k++) {
+            const uint32_t code = (nib >> (4 * k)) & 0xfu;
+            const uint32_t e = code < 15u ? ub + code : (uint32_t)esc[ep++];
+            u[k] = ((sm[k] & 0x800000u) << 8) | (e << 23) | (sm[k] & 0x7fffffu);
+        }
+    }
+}
+#endif
+
 int Engine::snapshot(int id) {
     Seq &s = seqs.at(id);
     size_t si = 0;
     while (si < snaps.size() && snaps[si].used) si++;
     if (si == snaps.size()) snaps.emplace_back();
     Snap &sn = snaps[si];
+#if defined(__HIP_PLATFORM_AMD__)
+    if (!sn.host) { CK(gpuHostAlloc(&sn.host, SSM_PACK_TOTAL)); sn.cap = SSM_PACK_TOTAL; }
+    sn.raw = false;
+#else
     if (!sn.host) CK(gpuHostAlloc(&sn.host, state_bytes()));
+#endif
     sn.used = true;
     sn.n = s.n;
     sn.pos = s.pos;
@@ -115,6 +177,16 @@ int Engine::snapshot(int id) {
     const size_t ssm = (size_t)48 * GV * GD * GD * 4, conv = (size_t)48 * QKV * 3 * 4;
     settle(s);
     CK(gpuStreamWaitEvent(st, copied, 0));
+#if defined(__HIP_PLATFORM_AMD__)
+    ssm_pack(s.ssm, stage_state, (uint32_t *)(stage_state + SSM_OFF_CNT), (uint32_t)SSM_ESC_CAP, st);
+    CK(gpuMemcpyAsync(stage_state + SSM_OFF_CONV, s.conv, conv, gpuMemcpyDeviceToDevice, st));
+    CK(gpuMemcpyAsync(stage_state + SSM_OFF_HLAST, s.h_last, D * 4, gpuMemcpyDeviceToDevice, st));
+    CK(gpuEventRecord(staged, st));
+    CK(gpuStreamWaitEvent(cst, staged, 0));
+    CK(gpuMemcpyAsync(sn.host, stage_state, SSM_PACK_TOTAL, gpuMemcpyDeviceToHost, cst));
+    CK(gpuEventRecord(copied, cst));
+    return (int)si;
+#else
     CK(gpuMemcpyAsync(stage_state, s.ssm, ssm, gpuMemcpyDeviceToDevice, st));
     CK(gpuMemcpyAsync(stage_state + ssm, s.conv, conv, gpuMemcpyDeviceToDevice, st));
     CK(gpuMemcpyAsync(stage_state + ssm + conv, s.h_last, D * 4, gpuMemcpyDeviceToDevice, st));
@@ -123,6 +195,7 @@ int Engine::snapshot(int id) {
     CK(gpuMemcpyAsync(sn.host, stage_state, state_bytes(), gpuMemcpyDeviceToHost, cst));
     CK(gpuEventRecord(copied, cst));
     return (int)si;
+#endif
 }
 
 void Engine::restore(int id, int snap) {
@@ -143,6 +216,23 @@ void Engine::restore(int id, int snap) {
     if (!s.ev[0]) for (gpuEvent_t &e : s.ev) CK(gpuEventCreateWithFlags(&e, gpuEventDisableTiming));
     CK(gpuEventRecord(staged, st));
     CK(gpuStreamWaitEvent(cst, staged, 0));
+#if defined(__HIP_PLATFORM_AMD__)
+    if (!sn.raw) {
+        CK(gpuMemcpyAsync(stage_state + SSM_OFF_META, h + SSM_OFF_META, SSM_PACK_TOTAL - SSM_OFF_META, gpuMemcpyHostToDevice, cst));
+        const size_t body4 = (size_t)4 * GV * SSM_PACK_HEAD;
+        for (int gl = 0; gl < 48; gl += 4) {
+            const size_t boff = (size_t)gl * GV * SSM_PACK_HEAD;
+            CK(gpuMemcpyAsync(stage_state + boff, h + boff, body4, gpuMemcpyHostToDevice, cst));
+            ssm_unpack(stage_state, s.ssm, gl * GV, 4 * GV, cst);
+            CK(gpuMemcpyAsync((uint8_t *)s.conv + gl * conv, h + SSM_OFF_CONV + gl * conv, 4 * conv, gpuMemcpyHostToDevice, cst));
+            CK(gpuEventRecord(s.ev[gl / 4], cst));
+        }
+        CK(gpuEventRecord(copied, cst));
+        s.restoring = true;
+        CK(gpuMemcpyAsync(s.h_last, h + SSM_OFF_HLAST, D * 4, gpuMemcpyHostToDevice, st));
+        return;
+    }
+#endif
     for (int gl = 0; gl < 48; gl += 4) {
         CK(gpuMemcpyAsync((uint8_t *)s.ssm + gl * ssm, h + gl * ssm, 4 * ssm, gpuMemcpyHostToDevice, cst));
         CK(gpuMemcpyAsync((uint8_t *)s.conv + gl * conv, h + 48 * ssm + gl * conv, 4 * conv, gpuMemcpyHostToDevice, cst));
@@ -173,7 +263,23 @@ void Engine::snap_export(int snap, uint8_t *dst) {
     memcpy(p, &h, sizeof h); p += sizeof h;
     memcpy(p, sn.top_v.data(), (size_t)h.n_top * 4); p += (size_t)h.n_top * 4;
     memcpy(p, sn.top_i.data(), (size_t)h.n_top * 4); p += (size_t)h.n_top * 4;
+#if defined(__HIP_PLATFORM_AMD__)
+    if (!sn.raw) {
+        const uint8_t *sh = (const uint8_t *)sn.host;
+        if (*(const uint32_t *)(sh + SSM_OFF_CNT) > SSM_ESC_CAP) FAIL("ssm snapshot escape overflow");
+        const SsmHeadMeta *meta = (const SsmHeadMeta *)(sh + SSM_OFF_META);
+        const uint8_t *esc_in = sh + SSM_OFF_ESC;
+        for (int hi = 0; hi < SSM_HEADS; hi++)
+            ssm_unpack_head((const uint32_t *)(sh + (size_t)hi * SSM_PACK_HEAD), esc_in + meta[hi].esc_off, meta[hi].base,
+                            (uint32_t *)p + (size_t)hi * SSM_H);
+        memcpy(p + (size_t)SSM_HEADS * SSM_H * 4, sh + SSM_OFF_CONV, SSM_CONV_BYTES + SSM_HLAST_BYTES);
+        p += h.state;
+    } else {
+        memcpy(p, sn.host, h.state); p += h.state;
+    }
+#else
     memcpy(p, sn.host, h.state); p += h.state;
+#endif
     for (int pg : sn.pages) {
         CK(gpuMemcpyAsync(p, kv_pool + (size_t)pg * KV_PAGE, KV_PAGE, gpuMemcpyDeviceToHost, cst));
         p += KV_PAGE;
@@ -205,13 +311,21 @@ int Engine::snap_import(int64_t from, int64_t off, size_t bytes) {
     while (si < snaps.size() && snaps[si].used) si++;
     if (si == snaps.size()) snaps.emplace_back();
     Snap &sn = snaps[si];
+#if defined(__HIP_PLATFORM_AMD__)
+    if (!sn.host) { CK(gpuHostAlloc(&sn.host, SSM_PACK_TOTAL)); sn.cap = SSM_PACK_TOTAL; }
+#else
     if (!sn.host) CK(gpuHostAlloc(&sn.host, state_bytes()));
+#endif
     sn.top_v.resize(h.n_top);
     sn.top_i.resize(h.n_top);
     bool ok = get(sn.top_v.data(), (size_t)h.n_top * 4) && get(sn.top_i.data(), (size_t)h.n_top * 4);
     const int64_t state_at = off;
     off += (int64_t)h.state;
+#if defined(__HIP_PLATFORM_AMD__)
+    const int per = (int)(sn.cap / 2 / KV_PAGE);
+#else
     const int per = (int)(h.state / 2 / KV_PAGE);
+#endif
     gpuEvent_t ev[2];
     for (gpuEvent_t &e : ev) CK(gpuEventCreateWithFlags(&e, gpuEventDisableTiming));
     sn.pages.clear();
@@ -229,7 +343,71 @@ int Engine::snap_import(int64_t from, int64_t off, size_t bytes) {
     CK(gpuStreamSynchronize(st));
     for (gpuEvent_t e : ev) CK(gpuEventDestroy(e));
     off = state_at;
+#if defined(__HIP_PLATFORM_AMD__)
+    if (ok) {
+        uint8_t *sh = (uint8_t *)sn.host;
+        SsmHeadMeta *meta = (SsmHeadMeta *)(sh + SSM_OFF_META);
+#if defined(_WIN32)
+        constexpr int NT = 1;
+#else
+        constexpr int NT = 8;
+#endif
+        std::vector<uint8_t> th_esc[NT];
+        std::atomic<bool> th_ok{true};
+        auto work = [&](int t) {
+            const int h0 = SSM_HEADS * t / NT, h1 = SSM_HEADS * (t + 1) / NT;
+            std::vector<uint32_t> tmp(SSM_H);
+            th_esc[t].reserve(32768);
+            for (int hi = h0; hi < h1; hi++) {
+                const uint64_t foff = (uint64_t)state_at + (uint64_t)hi * SSM_H * 4;
+                for (size_t got = 0; got < (size_t)SSM_H * 4;) {
+                    const int64_t r = os::read_at(file, (uint8_t *)tmp.data() + got, (size_t)SSM_H * 4 - got, foff + got);
+                    if (r <= 0) { th_ok.store(false, std::memory_order_relaxed); return; }
+                    got += (size_t)r;
+                }
+                const uint32_t eo = (uint32_t)th_esc[t].size();
+                uint8_t base = 0;
+                ssm_pack_head(tmp.data(), (uint32_t *)(sh + (size_t)hi * SSM_PACK_HEAD), th_esc[t], base);
+                meta[hi] = {eo, base, {0, 0, 0}};
+            }
+        };
+        if (NT > 1) {
+            std::thread th[NT];
+            for (int t = 0; t < NT; t++) th[t] = std::thread(work, t);
+            for (int t = 0; t < NT; t++) th[t].join();
+        } else {
+            work(0);
+        }
+        size_t tot_esc = 0;
+        for (int t = 0; t < NT; t++) tot_esc += th_esc[t].size();
+        ok = th_ok.load();
+        if (ok && tot_esc <= SSM_ESC_CAP) {
+            uint32_t cur = 0;
+            for (int t = 0; t < NT; t++) {
+                const int h0 = SSM_HEADS * t / NT, h1 = SSM_HEADS * (t + 1) / NT;
+                for (int hi = h0; hi < h1; hi++) meta[hi].esc_off += cur;
+                if (!th_esc[t].empty()) memcpy(sh + SSM_OFF_ESC + cur, th_esc[t].data(), th_esc[t].size());
+                cur += (uint32_t)th_esc[t].size();
+            }
+            *(uint32_t *)(sh + SSM_OFF_CNT) = cur;
+            off = state_at + (int64_t)SSM_HEADS * SSM_H * 4;
+            ok = get(sh + SSM_OFF_CONV, SSM_CONV_BYTES + SSM_HLAST_BYTES);
+            sn.raw = false;
+        } else if (ok) {
+            if (sn.cap < state_bytes()) {
+                CK(gpuHostFree(sn.host));
+                CK(gpuHostAlloc(&sn.host, state_bytes()));
+                sn.cap = state_bytes();
+            }
+            off = state_at;
+            ok = get(sn.host, h.state);
+            sn.raw = true;
+        }
+    }
+    if (!ok) {
+#else
     if (!ok || !get(sn.host, h.state)) {
+#endif
         for (int p : sn.pages) page_release(p);
         sn.pages.clear();
         return -1;

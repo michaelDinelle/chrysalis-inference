@@ -250,14 +250,21 @@ void Engine::load(const std::string &path, int max_seqs, size_t reserve_bytes) {
     load_total = total_bytes;
 
 #if defined(__HIP_PLATFORM_AMD__)
+    constexpr int NW = 6;
     std::atomic<size_t> disk_bytes{0};
-    std::atomic<bool> gpu_ready{false};
+    std::atomic<int> gpu_ready{0}, pre_done{0}, next{0}, submitted{0}, embd_alloc{0};
     std::atomic<size_t> pre_off{(size_t)(jobs.front().t->data - g.base)};
     const size_t pre_end = (size_t)(jobs.back().t->data - g.base) + jobs.back().t->nbytes;
-    std::vector<std::thread> pre;
-    for (int w = 0; w < 2; w++) pre.emplace_back([&] {
+    uint8_t *ring = nullptr;
+    std::vector<gpuEvent_t> done(n);
+    std::vector<std::atomic<uint8_t>> filled(n);
+    std::vector<std::thread> writers;
+    for (int w = 0; w < NW; w++) writers.emplace_back([&, w] {
         constexpr size_t CHUNK = 4 << 20;
         const os::File fd = os::open_read(path.c_str());
+#if defined(__linux__)
+        const int dfd = open(path.c_str(), O_RDONLY | O_DIRECT);
+#endif
         uint8_t *tmp = (uint8_t *)os::aligned(4096, CHUNK);
         while (!gpu_ready.load(std::memory_order_acquire)) {
             const size_t o = pre_off.fetch_add(CHUNK, std::memory_order_relaxed);
@@ -269,30 +276,9 @@ void Engine::load(const std::string &path, int max_seqs, size_t reserve_bytes) {
                 got += (size_t)r;
             }
         }
-        os::aligned_free(tmp);
-        os::close(fd);
-    });
-    CK(hipInit(0));
-    CK(gpuSetDevice(0));
-    CK(gpuFree(nullptr));
-    const double t_gpu = now();
-    hipDeviceProp_t prop;
-    CK(hipGetDeviceProperties(&prop, 0));
-    uint8_t *ring;
-    if (prop.isLargeBar) CK(hipExtMallocWithFlags((void **)&ring, RING, hipDeviceMallocFinegrained));
-    else CK(gpuHostMalloc(&ring, RING));
-    std::vector<gpuEvent_t> done(n);
-    for (gpuEvent_t &e : done) CK(gpuEventCreateWithFlags(&e, gpuEventDisableTiming));
-    gpu_ready.store(true, std::memory_order_release);
-    for (std::thread &t : pre) t.join();
-
-    std::atomic<int> next{0}, submitted{0}, embd_alloc{0};
-    std::vector<std::atomic<uint8_t>> filled(n);
-    std::vector<std::thread> writers;
-    for (int w = 0; w < 4; w++) writers.emplace_back([&, w] {
-        constexpr size_t CHUNK = 4 << 20;
-        const os::File fd = os::open_read(path.c_str());
-        uint8_t *tmp = (uint8_t *)os::aligned(4096, CHUNK);
+        wait_for(gpu_ready, 1);
+        if (pre_done.fetch_add(1, std::memory_order_acq_rel) + 1 == NW) pre_done.notify_all();
+        wait_for(pre_done, NW);
         for (int i; (i = next.fetch_add(1)) < n;) {
             const Piece &pc = pieces[i];
             const uint8_t *src = jobs[pc.job].t->data + pc.src;
@@ -304,27 +290,46 @@ void Engine::load(const std::string &path, int max_seqs, size_t reserve_bytes) {
             }
             if (missing) {
                 disk_bytes.fetch_add(missing * 4096, std::memory_order_relaxed);
-                for (size_t o = 0; o < pc.len;) {
-                    const size_t want = std::min(CHUNK, pc.len - o);
-                    size_t got = 0;
-                    while (got < want) {
-                        const int64_t r = os::read_at(fd, tmp + got, want - got, foff + o + got);
-                        if (r <= 0) FAIL("cannot read the model weights");
-                        got += (size_t)r;
+#if defined(__linux__)
+                if (dfd >= 0 && missing == (pb - pa) / 4096 && pb <= g.size) {
+                    for (size_t o = 0; o < pc.len;) {
+                        const size_t cur = foff + o, ca = cur & ~size_t(4095), lead = cur - ca;
+                        const size_t want = std::min((CHUNK - lead) & ~size_t(63), pc.len - o);
+                        const size_t need = ((cur + want + 4095) & ~size_t(4095)) - ca;
+                        for (size_t got = 0; got < need;) {
+                            const ssize_t r = pread(dfd, tmp + got, need - got, (off_t)(ca + got));
+                            if (r <= 0) FAIL("cannot read the model weights");
+                            got += (size_t)r;
+                        }
+                        stream_copy(ring + pc.ring + o, tmp + lead, want);
+                        o += want;
                     }
-                    stream_copy(ring + pc.ring + o, tmp, want);
-                    o += want;
+                } else
+#endif
+                {
+                    for (size_t o = 0; o < pc.len;) {
+                        const size_t want = std::min(CHUNK, pc.len - o);
+                        size_t got = 0;
+                        while (got < want) {
+                            const int64_t r = os::read_at(fd, tmp + got, want - got, foff + o + got);
+                            if (r <= 0) FAIL("cannot read the model weights");
+                            got += (size_t)r;
+                        }
+                        stream_copy(ring + pc.ring + o, tmp, want);
+                        o += want;
+                    }
+                    os::forget(fd, foff, pc.len);
                 }
-                os::forget(fd, foff, pc.len);
             } else {
                 stream_copy(ring + pc.ring, src, pc.len);
                 os::forget(fd, foff, pc.len);
+                os::drop_mapped((void *)(g.base + pa), pb - pa);
             }
             publish(filled[i], (uint8_t)1);
         }
         wait_for(embd_alloc, 1);
         const size_t nb = (size_t)embd.rows * embd.cols / 256;
-        const size_t b0 = nb * w / 4, b1 = nb * (w + 1) / 4;
+        const size_t b0 = nb * w / NW, b1 = nb * (w + 1) / NW;
         constexpr size_t ECHUNK = CHUNK / 136;
         for (size_t b = b0; b < b1; b += ECHUNK) {
             const size_t m = std::min(ECHUNK, b1 - b);
@@ -338,9 +343,21 @@ void Engine::load(const std::string &path, int max_seqs, size_t reserve_bytes) {
             }
         }
         os::forget(fd, embd_offset + b0 * 136, (b1 - b0) * 136);
+#if defined(__linux__)
+        if (dfd >= 0) close(dfd);
+#endif
         os::aligned_free(tmp);
         os::close(fd);
     });
+    CK(hipInit(0));
+    CK(gpuSetDevice(0));
+    CK(gpuFree(nullptr));
+    const double t_gpu = now();
+    hipDeviceProp_t prop;
+    CK(hipGetDeviceProperties(&prop, 0));
+    if (prop.isLargeBar) CK(hipExtMallocWithFlags((void **)&ring, RING, hipDeviceMallocFinegrained));
+    else CK(gpuHostMalloc(&ring, RING));
+    for (gpuEvent_t &e : done) CK(gpuEventCreateWithFlags(&e, gpuEventDisableTiming));
 #else
     std::atomic<size_t> prefetched{0};
     const size_t lo = jobs.front().t->data - g.base, hi = jobs.back().t->data - g.base + jobs.back().t->nbytes;
@@ -396,6 +413,9 @@ void Engine::load(const std::string &path, int max_seqs, size_t reserve_bytes) {
     CK(gpuEventRecord(copied, cst));
     f32_to_f16(nullptr, nullptr, 0, st);
     CK(gpuStreamSynchronize(st));
+#if defined(__HIP_PLATFORM_AMD__)
+    publish(gpu_ready, 1);
+#endif
     std::atomic<int> slabs_ready{0}, gdn_ready{0};
     std::vector<uint8_t *> slab_base(slab_bytes.size());
     std::thread vram([&] {
@@ -443,7 +463,7 @@ void Engine::load(const std::string &path, int max_seqs, size_t reserve_bytes) {
         publish(embd_alloc, 1);
         snaps.resize(std::max<size_t>(snaps.size(), 2));
         for (Snap &sn : snaps)
-            if (!sn.host) CK(gpuHostMalloc(&sn.host, state_bytes()));
+            if (!sn.host) { CK(gpuHostMalloc(&sn.host, SSM_PACK_TOTAL)); sn.cap = SSM_PACK_TOTAL; }
 #endif
     });
 
@@ -491,9 +511,11 @@ void Engine::load(const std::string &path, int max_seqs, size_t reserve_bytes) {
         CK(gpuEventRecord(done[i], st));
         publish(submitted, i + 1);
         load_done += pc.len;
+#if !defined(__HIP_PLATFORM_AMD__)
         const uintptr_t a = (uintptr_t)(j.t->data + pc.src) & ~uintptr_t(4095);
         const uintptr_t e = ((uintptr_t)(j.t->data + pc.src + pc.len) + 4095) & ~uintptr_t(4095);
         os::drop_mapped((void *)a, e - a);
+#endif
     }
     CK(gpuStreamSynchronize(st));
     const double t_weights = now();

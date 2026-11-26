@@ -33,6 +33,23 @@ void rmsnorm(const float *x, const float *w, int T, int n, int ldx, int ldo, flo
 void norm_rows(const float *x, const float *w, int T, float *of, half *oh, QAct oq, gpuStream_t st);
 #if defined(__HIP_PLATFORM_AMD__)
 void swiglu_h(half *g, const half *u, int64_t n, gpuStream_t st);
+struct SsmHeadMeta { uint32_t esc_off; uint8_t base, pad[3]; };
+constexpr int SSM_HEADS = 48 * GV;
+constexpr int SSM_H = GD * GD;
+constexpr size_t SSM_PACK_HEAD = (size_t)SSM_H / 8 * 28;
+constexpr size_t SSM_PACK_BODY = (size_t)SSM_HEADS * SSM_PACK_HEAD;
+constexpr size_t SSM_CONV_BYTES = (size_t)48 * QKV * 3 * 4;
+constexpr size_t SSM_HLAST_BYTES = (size_t)D * 4;
+constexpr size_t SSM_META_BYTES = (size_t)SSM_HEADS * sizeof(SsmHeadMeta);
+constexpr size_t SSM_ESC_CAP = 512 << 10;
+constexpr size_t SSM_OFF_CONV = SSM_PACK_BODY;
+constexpr size_t SSM_OFF_HLAST = SSM_OFF_CONV + SSM_CONV_BYTES;
+constexpr size_t SSM_OFF_META = SSM_OFF_HLAST + SSM_HLAST_BYTES;
+constexpr size_t SSM_OFF_CNT = SSM_OFF_META + SSM_META_BYTES;
+constexpr size_t SSM_OFF_ESC = SSM_OFF_CNT + 256;
+constexpr size_t SSM_PACK_TOTAL = SSM_OFF_ESC + SSM_ESC_CAP;
+void ssm_pack(const float *ssm, uint8_t *dst, uint32_t *esc_cnt, uint32_t esc_cap, gpuStream_t st);
+void ssm_unpack(const uint8_t *src, float *ssm, int h0, int nh, gpuStream_t st);
 #endif
 void store_f16(const half *x, int n, int T, float *y, int ldy, bool accumulate, gpuStream_t st);
 void topk(const float *logits, int T, int n, int ld, float *scratch_v, int *scratch_i, float *ov, int *oi, gpuStream_t st);

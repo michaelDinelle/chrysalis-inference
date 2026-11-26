@@ -192,3 +192,140 @@ __global__ __launch_bounds__(1024) void k_argmax(const float *logits, int n, int
 void argmax(const float *logits, int T, int n, int ld, int *out, hipStream_t st) {
     k_argmax<<<T, 1024, 0, st>>>(logits, n, ld, out);
 }
+
+__global__ __launch_bounds__(256) void k_ssm_pack(const uint32_t *ssm, uint8_t *dst, uint32_t *esc_cnt, uint32_t esc_cap) {
+    __shared__ uint8_t lds_esc[SSM_H];
+    __shared__ uint32_t wsum[8];
+    __shared__ uint32_t head_esc;
+    const int h = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    const uint32_t *src = ssm + (size_t)h * SSM_H;
+    uint32_t se = (src[tid * 64 + ((tid * 5) & 63)] >> 23) & 0xffu;
+    for (int off = 16; off > 0; off >>= 1) se += __shfl_xor(se, off, 32);
+    if (lane == 0) wsum[wid] = se;
+    __syncthreads();
+    uint32_t tot_e = 0;
+    for (int w = 0; w < 8; w++) tot_e += wsum[w];
+    __syncthreads();
+    const int bi = ((int)(tot_e + 128u) >> 8) - 8;
+    const uint32_t base = (uint32_t)(bi < 0 ? 0 : bi > 241 ? 241 : bi);
+    uint32_t local_esc = 0;
+    uint32_t *body = (uint32_t *)(dst + (size_t)h * SSM_PACK_HEAD);
+    for (int r = 0; r < SSM_H / 8 / 256; r++) {
+        const int g = r * 256 + tid;
+        const uint4 a = *(const uint4 *)(src + g * 8);
+        const uint4 b = *(const uint4 *)(src + g * 8 + 4);
+        const uint32_t u[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+        uint32_t sm[8], nib = 0;
+        uint8_t my_e[8];
+        uint32_t ne = 0;
+        for (int k = 0; k < 8; k++) {
+            const uint32_t e = (u[k] >> 23) & 0xffu;
+            sm[k] = ((u[k] >> 8) & 0x800000u) | (u[k] & 0x7fffffu);
+            const uint32_t d = e - base;
+            const uint32_t code = d < 15u ? d : 15u;
+            nib |= code << (4 * k);
+            if (code == 15u) my_e[ne++] = (uint8_t)e;
+        }
+        uint32_t *p = body + g * 7;
+        p[0] = sm[0] | (sm[1] << 24);
+        p[1] = (sm[1] >> 8) | (sm[2] << 16);
+        p[2] = (sm[2] >> 16) | (sm[3] << 8);
+        p[3] = sm[4] | (sm[5] << 24);
+        p[4] = (sm[5] >> 8) | (sm[6] << 16);
+        p[5] = (sm[6] >> 16) | (sm[7] << 8);
+        p[6] = nib;
+        uint32_t ws = ne;
+        for (int s = 1; s < 32; s <<= 1) {
+            const uint32_t v = __shfl_up(ws, s, 32);
+            ws += lane >= s ? v : 0u;
+        }
+        if (lane == 31) wsum[wid] = ws;
+        __syncthreads();
+        uint32_t wbase = 0, rtot = 0;
+        for (int w = 0; w < 8; w++) {
+            if (w < wid) wbase += wsum[w];
+            rtot += wsum[w];
+        }
+        const uint32_t off = local_esc + wbase + ws - ne;
+        for (uint32_t k = 0; k < ne; k++) lds_esc[off + k] = my_e[k];
+        local_esc += rtot;
+        __syncthreads();
+    }
+    if (tid == 0) {
+        head_esc = atomicAdd(esc_cnt, local_esc);
+        ((SsmHeadMeta *)(dst + SSM_OFF_META))[h] = {head_esc, (uint8_t)base, {0, 0, 0}};
+    }
+    __syncthreads();
+    uint8_t *esc_out = dst + SSM_OFF_ESC;
+    for (uint32_t i = tid; i < local_esc; i += 256)
+        if (head_esc + i < esc_cap) esc_out[head_esc + i] = lds_esc[i];
+}
+
+void ssm_pack(const float *ssm, uint8_t *dst, uint32_t *esc_cnt, uint32_t esc_cap, hipStream_t st) {
+    CK(hipMemsetAsync(esc_cnt, 0, 4, st));
+    k_ssm_pack<<<SSM_HEADS, 256, 0, st>>>((const uint32_t *)ssm, dst, esc_cnt, esc_cap);
+}
+
+__global__ __launch_bounds__(256) void k_ssm_unpack(const uint8_t *src, uint32_t *ssm, int h0) {
+    __shared__ uint32_t head_esc;
+    __shared__ uint32_t wsum[8];
+    __shared__ uint8_t base_s;
+    const int h = h0 + blockIdx.x, tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    if (tid == 0) {
+        const SsmHeadMeta m = ((const SsmHeadMeta *)(src + SSM_OFF_META))[h];
+        head_esc = m.esc_off;
+        base_s = m.base;
+    }
+    __syncthreads();
+    const uint32_t base = base_s;
+    uint32_t esc_pos = head_esc;
+    const uint32_t *body = (const uint32_t *)(src + (size_t)h * SSM_PACK_HEAD);
+    const uint8_t *esc_in = src + SSM_OFF_ESC;
+    uint32_t *dst = ssm + (size_t)h * SSM_H;
+    for (int r = 0; r < SSM_H / 8 / 256; r++) {
+        const int g = r * 256 + tid;
+        const uint32_t *p = body + g * 7;
+        const uint32_t p0 = p[0], p1 = p[1], p2 = p[2], p3 = p[3], p4 = p[4], p5 = p[5], nib = p[6];
+        uint32_t m = nib & (nib >> 1);
+        m &= m >> 2;
+        m &= 0x11111111u;
+        const uint32_t ne = (uint32_t)__popc(m);
+        uint32_t ws = ne;
+        for (int s = 1; s < 32; s <<= 1) {
+            const uint32_t v = __shfl_up(ws, s, 32);
+            ws += lane >= s ? v : 0u;
+        }
+        if (lane == 31) wsum[wid] = ws;
+        __syncthreads();
+        uint32_t wbase = 0, rtot = 0;
+        for (int w = 0; w < 8; w++) {
+            if (w < wid) wbase += wsum[w];
+            rtot += wsum[w];
+        }
+        uint32_t off = esc_pos + wbase + ws - ne;
+        const uint32_t sm[8] = {
+            p0 & 0xffffffu,
+            (p0 >> 24) | ((p1 & 0xffffu) << 8),
+            (p1 >> 16) | ((p2 & 0xffu) << 16),
+            p2 >> 8,
+            p3 & 0xffffffu,
+            (p3 >> 24) | ((p4 & 0xffffu) << 8),
+            (p4 >> 16) | ((p5 & 0xffu) << 16),
+            p5 >> 8
+        };
+        uint32_t u[8];
+        for (int k = 0; k < 8; k++) {
+            const uint32_t code = (nib >> (4 * k)) & 0xfu;
+            const uint32_t e = code < 15u ? base + code : (uint32_t)esc_in[off++];
+            u[k] = ((sm[k] & 0x800000u) << 8) | (e << 23) | (sm[k] & 0x7fffffu);
+        }
+        *(uint4 *)(dst + g * 8) = make_uint4(u[0], u[1], u[2], u[3]);
+        *(uint4 *)(dst + g * 8 + 4) = make_uint4(u[4], u[5], u[6], u[7]);
+        esc_pos += rtot;
+        __syncthreads();
+    }
+}
+
+void ssm_unpack(const uint8_t *src, float *ssm, int h0, int nh, hipStream_t st) {
+    k_ssm_unpack<<<nh, 256, 0, st>>>(src, (uint32_t *)ssm, h0);
+}

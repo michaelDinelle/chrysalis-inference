@@ -133,6 +133,7 @@ struct Arena {
     }
 };
 
+#if !defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
 #if defined(__HIP_PLATFORM_AMD__)
 template <int M> __device__ __forceinline__ int lane_xor(int v) {
     static_assert(M == 1 || M == 2 || M == 4 || M == 8 || M == 16, "lane_xor: M");
@@ -206,4 +207,5 @@ __device__ __forceinline__ unsigned load_relaxed_gpu(const unsigned *p) {
 __device__ __forceinline__ void store_sys(unsigned *p, unsigned v) { asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory"); }
 __device__ __forceinline__ void store_gpu(unsigned *p, unsigned v) { asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory"); }
 __device__ __forceinline__ void store_relaxed_gpu(unsigned *p, unsigned v) { asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory"); }
+#endif
 #endif

@@ -72,6 +72,7 @@ struct Arena {
     }
 };
 
+#if !defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
 #if defined(__HIP_PLATFORM_AMD__)
 template <int M> __device__ __forceinline__ int lane_xor(int v) {
     static_assert(M == 1 || M == 2 || M == 4 || M == 8 || M == 16, "lane_xor: M");
@@ -139,4 +140,5 @@ __device__ __forceinline__ uint32_t pack_h2(float lo, float hi) {
     const half2 h = __floats2half2_rn(lo, hi);
     return *(const uint32_t *)&h;
 }
+#endif
 #endif
