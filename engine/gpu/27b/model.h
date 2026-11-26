@@ -49,6 +49,12 @@ struct Engine {
     QTensor embd, out;
     std::string model_path;
     size_t embd_offset = 0;
+#if defined(__HIP_PLATFORM_AMD__)
+    os::File embd_fd = os::NO_FILE;
+    EmbdHi embd_hi{};
+    int embd_hi_n = 0;
+    void embd_ensure(const int *tokens, int n);
+#endif
     float *out_norm = nullptr;
     Layer L[NL], M;
     QTensor eh_proj;

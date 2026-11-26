@@ -249,6 +249,59 @@ void Engine::load(const std::string &path, int max_seqs, size_t reserve_bytes) {
     const int n = (int)pieces.size();
     load_total = total_bytes;
 
+#if defined(__HIP_PLATFORM_AMD__)
+    std::atomic<size_t> disk_bytes{0};
+    CK(hipInit(0));
+    CK(gpuSetDevice(0));
+    CK(gpuFree(nullptr));
+    const double t_gpu = now();
+    hipDeviceProp_t prop;
+    CK(hipGetDeviceProperties(&prop, 0));
+    uint8_t *ring;
+    if (prop.isLargeBar) CK(hipExtMallocWithFlags((void **)&ring, RING, hipDeviceMallocFinegrained));
+    else CK(gpuHostMalloc(&ring, RING));
+    std::vector<gpuEvent_t> done(n);
+    for (gpuEvent_t &e : done) CK(gpuEventCreateWithFlags(&e, gpuEventDisableTiming));
+
+    std::atomic<int> next{0}, submitted{0};
+    std::vector<std::atomic<uint8_t>> filled(n);
+    std::vector<std::thread> writers;
+    for (int w = 0; w < 4; w++) writers.emplace_back([&] {
+        constexpr size_t CHUNK = 4 << 20;
+        const os::File fd = os::open_read(path.c_str());
+        uint8_t *tmp = (uint8_t *)os::aligned(4096, CHUNK);
+        for (int i; (i = next.fetch_add(1)) < n;) {
+            const Piece &pc = pieces[i];
+            const uint8_t *src = jobs[pc.job].t->data + pc.src;
+            const size_t foff = (size_t)(src - g.base), pa = foff & ~size_t(4095), pb = (foff + pc.len + 4095) & ~size_t(4095);
+            const size_t missing = os::missing(g.base + pa, pb - pa);
+            if (pc.dep >= 0) {
+                wait_for(submitted, pc.dep + 1);
+                CK(gpuEventSynchronize(done[pc.dep]));
+            }
+            if (missing) {
+                disk_bytes.fetch_add(missing * 4096, std::memory_order_relaxed);
+                for (size_t o = 0; o < pc.len;) {
+                    const size_t want = std::min(CHUNK, pc.len - o);
+                    size_t got = 0;
+                    while (got < want) {
+                        const int64_t r = os::read_at(fd, tmp + got, want - got, foff + o + got);
+                        if (r <= 0) FAIL("cannot read the model weights");
+                        got += (size_t)r;
+                    }
+                    stream_copy(ring + pc.ring + o, tmp, want);
+                    o += want;
+                }
+                os::forget(fd, foff, pc.len);
+            } else {
+                stream_copy(ring + pc.ring, src, pc.len);
+            }
+            publish(filled[i], (uint8_t)1);
+        }
+        os::aligned_free(tmp);
+        os::close(fd);
+    });
+#else
     std::atomic<size_t> prefetched{0};
     const size_t lo = jobs.front().t->data - g.base, hi = jobs.back().t->data - g.base + jobs.back().t->nbytes;
     size_t disk_bytes = 0;
@@ -270,26 +323,12 @@ void Engine::load(const std::string &path, int max_seqs, size_t reserve_bytes) {
         os::close(fd);
     });
 
-#if defined(__HIP_PLATFORM_AMD__)
-    CK(hipInit(0));
-    CK(gpuSetDevice(0));
-    CK(gpuFree(nullptr));
-    const double t_gpu = now();
-    hipDeviceProp_t prop;
-    CK(hipGetDeviceProperties(&prop, 0));
-#else
     for (int l = first_spill; l < NL; l++) {
         spill[l].bytes = (spill_off[l] + 4095) & ~size_t(4095);
         CK(gpuHostMalloc(&spill[l].host, spill[l].bytes));
     }
-#endif
     uint8_t *ring;
-#if defined(__HIP_PLATFORM_AMD__)
-    if (prop.isLargeBar) CK(hipExtMallocWithFlags((void **)&ring, RING, hipDeviceMallocFinegrained));
-    else CK(gpuHostMalloc(&ring, RING));
-#else
     CK(gpuHostMalloc(&ring, RING));
-#endif
     std::vector<gpuEvent_t> done(n);
     for (gpuEvent_t &e : done) CK(gpuEventCreateWithFlags(&e, gpuEventDisableTiming));
 
@@ -309,6 +348,7 @@ void Engine::load(const std::string &path, int max_seqs, size_t reserve_bytes) {
             publish(filled[i], (uint8_t)1);
         }
     });
+#endif
     CK(gpuStreamCreateWithFlags(&st, gpuStreamNonBlocking));
     CK(gpuStreamCreateWithFlags(&cst, gpuStreamNonBlocking));
     CK(gpuEventCreateWithFlags(&staged, gpuEventDisableTiming));
@@ -401,7 +441,9 @@ void Engine::load(const std::string &path, int max_seqs, size_t reserve_bytes) {
     CK(gpuStreamSynchronize(st));
     const double t_weights = now();
     for (std::thread &w : writers) w.join();
+#if !defined(__HIP_PLATFORM_AMD__)
     prefetch.join();
+#endif
     for (gpuEvent_t e : done) CK(gpuEventDestroy(e));
 #if defined(__HIP_PLATFORM_AMD__)
     if (prop.isLargeBar) CK(gpuFree(ring));
@@ -437,15 +479,53 @@ void Engine::load(const std::string &path, int max_seqs, size_t reserve_bytes) {
         fprintf(stderr, "chrysalis: layers %d to %d also in VRAM the KV cache isn't using (%.2f GB), until a context needs it\n", first_spill,
                 spill_from() - 1, (double)lent_pages() * KV_PAGE / 1e9);
 #endif
+#if defined(__HIP_PLATFORM_AMD__)
+    fprintf(stderr, "chrysalis: loaded in %.2f s: GPU ready after %.2f s, %.1f GB of weights at %.1f GB/s, %.1f GB read from disk\n",
+            t1 - t0, t_gpu - t0, total_bytes / 1e9, total_bytes / 1e9 / (t_weights - t_gpu), (double)disk_bytes.load() / 1e9);
+#else
     fprintf(stderr, "chrysalis: loaded in %.2f s: GPU ready after %.2f s, %.1f GB of weights at %.1f GB/s, %.1f GB read from disk\n",
             t1 - t0, t_gpu - t0, total_bytes / 1e9, total_bytes / 1e9 / (t_weights - t_gpu), disk_bytes / 1e9);
+#endif
 }
+
+#if defined(__HIP_PLATFORM_AMD__)
+void Engine::embd_ensure(const int *tokens, int n) {
+    const size_t row_b = (size_t)(embd.cols / 256) * 136;
+    for (int i = 0; i < n; i++) {
+        const int t = tokens[i];
+        if (t < embd.rows || t >= VOCAB) continue;
+        int32_t &slot = embd_hi.map[t - embd.rows];
+        if (slot >= 0) continue;
+        const int s = embd_hi_n++;
+        const int ci = s >> 8, ri = s & 255;
+        if (!embd_hi.chunks[ci]) CK(gpuHostMalloc(&embd_hi.chunks[ci], (size_t)256 * row_b));
+        uint8_t *dst = embd_hi.chunks[ci] + (size_t)ri * row_b;
+        const uint64_t off = embd_offset + (size_t)t * row_b;
+        for (size_t got = 0; got < row_b;) {
+            const int64_t r = os::read_at(embd_fd, dst + got, row_b - got, off + got);
+            if (r <= 0) FAIL("cannot read the token embeddings");
+            got += (size_t)r;
+        }
+        slot = s;
+    }
+}
+#endif
 
 void Engine::warmup() {
     if (embd.q) return;
     load_phase = 2;
     struct Done { ~Done() { load_phase = 3; } } done_;
     const double t0 = now();
+#if defined(__HIP_PLATFORM_AMD__)
+    embd.rows = std::min(embd.rows, DRAFT_VOCAB);
+    embd_fd = os::open_read(model_path.c_str());
+    if (embd_fd == os::NO_FILE) FAIL("cannot open %s", model_path.c_str());
+    const size_t hi_n = (size_t)(VOCAB - embd.rows);
+    CK(gpuHostMalloc(&embd_hi.map, hi_n * 4));
+    memset(embd_hi.map, 0xff, hi_n * 4);
+    CK(gpuHostMalloc(&embd_hi.chunks, 1024 * sizeof(uint8_t *)));
+    memset(embd_hi.chunks, 0, 1024 * sizeof(uint8_t *));
+#endif
     const size_t ne = (size_t)embd.rows * embd.cols, nb = ne / 256;
     CK(gpuHostMalloc(&embd.q, ne / 2)); CK(gpuHostMalloc(&embd.sc, ne / 64));
     CK(gpuHostMalloc(&embd.sh, nb * 2)); CK(gpuHostMalloc(&embd.d, nb * 2));
@@ -467,13 +547,24 @@ void Engine::warmup() {
                 memcpy(embd.q + (b + k) * 128, blk + 8, 128);
             }
         }
+#if defined(__HIP_PLATFORM_AMD__)
+        os::forget(fd, embd_offset + b0 * 136, (b1 - b0) * 136);
+#endif
         os::close(fd);
     });
+#if defined(__HIP_PLATFORM_AMD__)
+    snaps.resize(std::max<size_t>(snaps.size(), 2));
+    for (Snap &sn : snaps)
+        if (!sn.host) CK(gpuHostMalloc(&sn.host, state_bytes()));
+    if (!lt) gpublasLtCreate(&lt);
+    for (std::thread &t : th) t.join();
+#else
     snaps.resize(std::max<size_t>(snaps.size(), 8));
     for (Snap &sn : snaps)
         if (!sn.host) CK(gpuHostMalloc(&sn.host, state_bytes()));
     for (std::thread &t : th) t.join();
     if (!lt) gpublasLtCreate(&lt);
+#endif
     int id = seq_new();
     const bool borrowed = id < 0;
     if (borrowed) id = 0;
@@ -518,54 +609,76 @@ void Engine::alloc_buffers(int max_seqs) {
     umax = (umax + 63) / 64 * 64;
     const size_t U = umax;
 #if defined(__HIP_PLATFORM_AMD__)
-    {
-        size_t need = 0;
-        auto add = [&](size_t bytes) { need += (bytes + 255) & ~size_t(255); };
-        add(U * 4); add(U * D * 4 * 3);
-        add(U * 16384 * 4); add(U * NKV * HD * 4 * 2);
-        add(U * GK * GD * 4 * 2); add(U * GV * GD * 4 * 2);
-        add(U * 2 * D * 2); add((size_t)FF * D * 2);
-        add(U * NH * HD * 2 * 2); add(U * FF * 2 * 2);
-        add(U * 2 * NH * HD * 2);
-        add(8 * FF * 4); add(8 * VOCAB * 4);
-        add((size_t)MAX_SPLITS * 8 * NH * HD * 4); add((size_t)MAX_SPLITS * 8 * NH * 2 * 4);
-        add(8 * 2 * D * 5 / 4 * 3);
-        add(8 * 64 * TOPK * 8 * 2);
-        add(8 * LOGIT_STATS * 4);
-        add(48 * 8 * (QKV + GK * GD + GV * GD + 2 * GV) * 4);
-        add(8 * D * 4 * 2); add(64);
-        add(U * sizeof(half *)); add(U * 3 * 4);
-        barena.init(need + (1 << 20));
-    }
+    auto carve = [&](Arena &a) {
+        auto sub = [&](uint8_t *p) { Arena s; s.base = p; s.cap = SIZE_MAX; return s; };
+        b.tokens = a.get<int>(U);
+        b.x = a.get<float>(U * D); b.hfin = a.get<float>(U * D);
+        b.hh = a.get<half>(U * 2 * D); b.deq = a.get<half>((size_t)FF * D);
+        b.o = nullptr; b.act = nullptr;
+        b.logits = a.get<float>(8 * (size_t)VOCAB);
+        b.hq = {a.get<int8_t>(8 * 2 * D), a.get<float>(8 * 2 * D / 32)};
+        b.mq = {a.get<int8_t>(8 * 2 * D), a.get<float>(8 * 2 * D / 32)};
+        b.aq = {a.get<int8_t>(8 * FF), a.get<float>(8 * FF / 32)};
+        b.topv = a.get<float>(8 * TOPK); b.topi = a.get<int>(8 * TOPK);
+        b.tops = a.get<float>(8 * LOGIT_STATS);
+        b.tsv = a.get<float>(8 * 64 * TOPK); b.tsi = a.get<int>(8 * 64 * TOPK);
+        b.mtp_x = a.get<float>(8 * D); b.draft = a.get<int>(16);
+        b.img = a.get<const half *>(U); b.rpos = a.get<int>(U * 3);
+
+        uint8_t *s0 = a.base + a.used;
+        Arena p0 = sub(s0);
+        b.proj = p0.get<float>(U * 16384);
+        Arena f0 = sub(s0);
+        b.ffn_g = f0.get<half>(U * FF); b.ffn_u = f0.get<half>(U * FF);
+        Arena m0 = sub(s0);
+        b.mtp_h = m0.get<float>(U * D);
+        b.v_raw = m0.get<float>(48 * 8 * QKV); b.v_kn = m0.get<float>(48 * 8 * GK * GD);
+        b.v_vc = m0.get<float>(48 * 8 * GV * GD); b.v_ab = m0.get<float>(48 * 8 * 2 * GV);
+        const size_t t0 = std::max({p0.used, f0.used, m0.used});
+
+        uint8_t *s1 = s0 + t0;
+        Arena a1 = sub(s1);
+        b.k = a1.get<float>(U * NKV * HD);
+        const size_t k_end = a1.used;
+        b.v = a1.get<float>(U * NKV * HD);
+        const size_t kv_end = a1.used;
+        b.Q16 = a1.get<half>(U * NH * HD);
+        b.part_o = a1.get<float>((size_t)MAX_SPLITS * 8 * NH * HD);
+        b.part_ml = a1.get<float>((size_t)MAX_SPLITS * 8 * NH * 2);
+
+        Arena g1 = sub(s1 + k_end);
+        b.qn = g1.get<float>(U * GK * GD);
+        b.kn = g1.get<float>(U * GK * GD);
+        b.vc = g1.get<float>(U * GV * GD);
+
+        Arena mx = sub(s1);
+        b.mix = mx.get<half>(U * NH * HD);
+
+        Arena gm = sub(s1 + std::max(kv_end, mx.used));
+        b.gemm16 = gm.get<half>(U * 2 * NH * HD);
+
+        const size_t t1 = std::max({a1.used, k_end + g1.used, std::max(kv_end, mx.used) + gm.used});
+        a.get<uint8_t>(t0 + t1);
+    };
+    Arena dry; dry.cap = SIZE_MAX;
+    carve(dry);
+    barena.init(dry.used + (1 << 20));
+    carve(barena);
 #else
     barena.init(arena_need(U));
-#endif
     b.tokens = barena.get<int>(U);
     b.x = barena.get<float>(U * D); b.hfin = barena.get<float>(U * D); b.mtp_h = barena.get<float>(U * D);
     b.proj = barena.get<float>(U * 16384); b.k = barena.get<float>(U * NKV * HD); b.v = barena.get<float>(U * NKV * HD);
     b.qn = barena.get<float>(U * GK * GD); b.kn = barena.get<float>(U * GK * GD);
     b.vc = barena.get<float>(U * GV * GD); b.o = barena.get<float>(U * GV * GD);
-#if defined(__HIP_PLATFORM_AMD__)
-    b.hh = barena.get<half>(U * 2 * D); b.deq = barena.get<half>((size_t)FF * D);
-#else
     b.hh = barena.get<half>(U * 2 * D);
-#endif
     b.Q16 = barena.get<half>(U * NH * HD); b.mix = barena.get<half>(U * NH * HD);
-#if defined(__HIP_PLATFORM_AMD__)
-    b.ffn_g = barena.get<half>(U * FF); b.ffn_u = barena.get<half>(U * FF);
-#endif
     b.gemm16 = barena.get<half>(U * 2 * NH * HD);
     b.act = barena.get<float>(8 * FF); b.logits = barena.get<float>(8 * (size_t)VOCAB);
     b.part_o = barena.get<float>((size_t)MAX_SPLITS * 8 * NH * HD); b.part_ml = barena.get<float>((size_t)MAX_SPLITS * 8 * NH * 2);
-#if defined(__HIP_PLATFORM_AMD__)
-    b.hq = {barena.get<int8_t>(8 * 2 * D), barena.get<float>(8 * 2 * D / 32)};
-    b.mq = {barena.get<int8_t>(8 * 2 * D), barena.get<float>(8 * 2 * D / 32)};
-    b.aq = {barena.get<int8_t>(8 * FF), barena.get<float>(8 * FF / 32)};
-#else
     b.hq = {barena.get<int8_t>(U * 2 * D), barena.get<float>(U * 2 * D / 32), barena.get<int8_t>(U * 2 * D)};
     b.mq = {barena.get<int8_t>(U * 2 * D), barena.get<float>(U * 2 * D / 32), barena.get<int8_t>(U * 2 * D)};
     b.aq = {barena.get<int8_t>(U * FF), barena.get<float>(U * FF / 32), barena.get<int8_t>(U * FF)};
-#endif
     b.topv = barena.get<float>(8 * TOPK); b.topi = barena.get<int>(8 * TOPK);
     b.tops = barena.get<float>(8 * LOGIT_STATS);
     b.tsv = barena.get<float>(8 * 64 * TOPK); b.tsi = barena.get<int>(8 * 64 * TOPK);
@@ -573,6 +686,7 @@ void Engine::alloc_buffers(int max_seqs) {
     b.v_vc = barena.get<float>(48 * 8 * GV * GD); b.v_ab = barena.get<float>(48 * 8 * 2 * GV);
     b.mtp_x = barena.get<float>(8 * D); b.draft = barena.get<int>(16);
     b.img = barena.get<const half *>(U); b.rpos = barena.get<int>(U * 3);
+#endif
 
     CK(gpuMalloc(&stage_state, state_bytes()));
     seqs.resize(max_seqs);

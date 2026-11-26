@@ -527,18 +527,30 @@ void dequant(const QTensor &W, half *out, hipStream_t st) {
     k_dequant<<<(nchunks + 255) / 256, 256, 0, st>>>(W, out, nchunks);
 }
 
-__global__ void k_embed(QTensor W, const int *tokens, const half *const *rows, float *out) {
+__global__ void k_embed(QTensor W, const int *tokens, const half *const *rows, float *out, EmbdHi hi) {
     const int t = blockIdx.y, K = W.cols;
     if (rows && rows[t]) {
         for (int c = threadIdx.x; c < K; c += blockDim.x) out[(size_t)t * K + c] = __half2float(rows[t][c]);
         return;
     }
     const int row = tokens[t];
+    const bool lo = row < W.rows;
+    const int slot = lo ? 0 : hi.map[row - W.rows];
+    const uint8_t *rptr = lo ? nullptr : hi.chunks[slot >> 8] + (size_t)(slot & 255) * (K / 256) * 136;
     for (int c = threadIdx.x; c < K / 32; c += blockDim.x) {
         const int sb = c >> 3, ib = c & 7;
-        const size_t gsb = (size_t)row * (K / 256) + sb;
-        const float dl = __half2float(W.d[gsb]) * iq4_scale(W, gsb, ib);
-        const uint32_t *w = (const uint32_t *)(W.q + (size_t)row * (K / 2) + sb * 128 + ib * 16);
+        float dl;
+        const uint32_t *w;
+        if (lo) {
+            const size_t gsb = (size_t)row * (K / 256) + sb;
+            dl = __half2float(W.d[gsb]) * iq4_scale(W, gsb, ib);
+            w = (const uint32_t *)(W.q + (size_t)row * (K / 2) + sb * 128 + ib * 16);
+        } else {
+            const uint8_t *blk = rptr + sb * 136;
+            const int sc = (((blk[4 + (ib >> 1)] >> 4 * (ib & 1)) & 0xf) | (((*(const uint16_t *)(blk + 2) >> 2 * ib) & 3) << 4)) - 32;
+            dl = __half2float(*(const half *)blk) * sc;
+            w = (const uint32_t *)(blk + 8 + ib * 16);
+        }
         float *o = out + (size_t)t * K + c * 32;
         for (int k = 0; k < 4; k++) {
             const int2 p = iq4_lookup(w[k]);
@@ -550,9 +562,9 @@ __global__ void k_embed(QTensor W, const int *tokens, const half *const *rows, f
     }
 }
 
-void embed(const QTensor &W, const int *tokens, const half *const *rows, int T, float *out, hipStream_t st) {
+void embed(const QTensor &W, const int *tokens, const half *const *rows, int T, float *out, hipStream_t st, EmbdHi hi) {
     if (W.type != IQ4_XS) FAIL("embed: expected IQ4_XS token embeddings");
-    k_embed<<<dim3(1, T), 256, 0, st>>>(W, tokens, rows, out);
+    k_embed<<<dim3(1, T), 256, 0, st>>>(W, tokens, rows, out, hi);
 }
 
 

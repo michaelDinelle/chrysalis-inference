@@ -430,7 +430,11 @@ void Engine::ffn_block(const Layer &w, int T, float *x, const float *next, float
 
 void Engine::forward(Seq &s, int T, bool verify, int rope0, bool rpos, bool img) {
     ensure_pages(s, s.n + T, s.n);
+#if defined(__HIP_PLATFORM_AMD__)
+    embed(embd, b.tokens, img ? b.img : nullptr, T, b.x, st, embd_hi);
+#else
     embed(embd, b.tokens, img ? b.img : nullptr, T, b.x, st);
+#endif
     if (T <= 8) norm_rows(b.x, L[0].attn_norm, T, nullptr, b.hh, b.hq, st);
 #if defined(__HIP_PLATFORM_AMD__)
     else rmsnorm(b.x, L[0].attn_norm, T, D, D, D, nullptr, b.hh, NO_Q, st);
@@ -463,7 +467,11 @@ void Engine::forward(Seq &s, int T, bool verify, int rope0, bool rpos, bool img)
 
 void Engine::forward_parts(const Part *p, int np, int T) {
     for (int i = 0; i < np; i++) ensure_pages(*p[i].s, p[i].s->n + p[i].T, p[i].s->n);
+#if defined(__HIP_PLATFORM_AMD__)
+    embed(embd, b.tokens, nullptr, T, b.x, st, embd_hi);
+#else
     embed(embd, b.tokens, nullptr, T, b.x, st);
+#endif
     norm_rows(b.x, L[0].attn_norm, T, nullptr, b.hh, b.hq, st);
     for (int l = 0, gl = 0; l < NL; l++) {
         if (is_attn_layer(l)) attn_parts(L[l], l / 4, p, np, T, b.x);
@@ -484,7 +492,11 @@ void Engine::mtp_forward(Seq &s, int T, int pos0, const float *h_prev, const int
 #endif
     const bool small = T <= 8;
     float *xm = small ? b.mtp_x : b.mtp_h;
+#if defined(__HIP_PLATFORM_AMD__)
+    embed(embd, tokens, img ? b.img : nullptr, T, b.x, st, embd_hi);
+#else
     embed(embd, tokens, img ? b.img : nullptr, T, b.x, st);
+#endif
 #if defined(__HIP_PLATFORM_AMD__)
     rmsnorm(b.x, enorm, T, D, D, 2 * D, nullptr, b.hh, small ? b.hq : NO_Q, st);
     rmsnorm(h_prev, hnorm, T, D, D, 2 * D, nullptr, b.hh + D, small ? QAct{b.hq.q + D, b.hq.d + D / 32} : NO_Q, st);
@@ -627,6 +639,9 @@ void Engine::prefill(int id, const int *tokens, const int *pos3, int n) {
     s.pending = -1;
     for (int done = 0; done < n;) {
         const int T = std::min(umax, n - done);
+#if defined(__HIP_PLATFORM_AMD__)
+        embd_ensure(tokens + done, T);
+#endif
         CK(gpuMemcpyAsync(b.tokens, tokens + done, T * 4, gpuMemcpyHostToDevice, st));
         const bool img = any_img && std::any_of(rows.begin() + done, rows.begin() + done + T, [](const half *r) { return r; });
         if (img) CK(gpuMemcpyAsync(b.img, rows.data() + done, T * sizeof(half *), gpuMemcpyHostToDevice, st));
@@ -731,6 +746,9 @@ void Engine::generate_batch(int n, const int *ids, const Sampling *sps, int *out
         k[i] = std::max(0, std::min({sps[i].n_draft, per - 1, max_out - counts[i] - 1}));
         q[i] = s.n;
         ensure_pages(s, q[i] + k[i] + 1, q[i]);
+#if defined(__HIP_PLATFORM_AMD__)
+        embd_ensure(&s.pending, 1);
+#endif
         CK(gpuMemcpyAsync(b.draft + T, &s.pending, 4, gpuMemcpyHostToDevice, st));
 #if defined(__HIP_PLATFORM_AMD__)
         for (int d = 0; d < k[i]; d++) mtp_draft(s, d, b.draft + T);
@@ -808,6 +826,9 @@ int Engine::generate(int id, const Sampling &sp, int *out, int max_out, float *r
     const int q = s.n;
     ensure_pages(s, q + k + 1, q);
 
+#if defined(__HIP_PLATFORM_AMD__)
+    embd_ensure(copied, nl + 1);
+#endif
     CK(gpuMemcpyAsync(b.draft, copied, (nl + 1) * 4, gpuMemcpyHostToDevice, st));
 #if defined(__HIP_PLATFORM_AMD__)
     for (int i = 0; i < k && nl == 0; i++) mtp_draft(s, i, b.draft);
@@ -883,6 +904,9 @@ int Engine::draft(int id, const Sampling &sp, const int *fixed, int nfixed, int 
     if (k > nf + nl) {
         const int q = s.n;
         ensure_pages(s, q + k + 1, q);
+#if defined(__HIP_PLATFORM_AMD__)
+        embd_ensure(copied, nf + 1);
+#endif
         CK(gpuMemcpyAsync(b.draft, copied, (nf + 1) * 4, gpuMemcpyHostToDevice, st));
 #if defined(__HIP_PLATFORM_AMD__)
         for (int i = 0; i < k; i++) mtp_draft(s, i, b.draft, i >= nf);
@@ -909,6 +933,9 @@ int Engine::generate_masked(int id, const Sampling &sp, const int *drafts, int k
     ensure_pages(s, s.n + k + 1, s.n);
     int toks[8] = {s.pending};
     std::copy(drafts, drafts + k, toks + 1);
+#if defined(__HIP_PLATFORM_AMD__)
+    embd_ensure(toks, k + 1);
+#endif
     CK(gpuMemcpyAsync(b.draft, toks, (k + 1) * 4, gpuMemcpyHostToDevice, st));
     CK(gpuMemcpyAsync(mask_rows(), masks, (size_t)(k + 1) * (VOCAB / 32) * 4, gpuMemcpyHostToDevice, st));
     return verify(s, sp, k, true, out, 0, nullptr, nullptr);

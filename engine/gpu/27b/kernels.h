@@ -20,7 +20,12 @@ void gemm_q(const QTensor &W, QAct x, int T, void *y, int ldy, int mode, bool y_
 void gemm_q_glu(const QTensor &Wg, const QTensor &Wu, QAct x, int T, QAct out, gpuStream_t st);
 #endif
 void dequant(const QTensor &W, half *out, gpuStream_t st);
+#if defined(__HIP_PLATFORM_AMD__)
+struct EmbdHi { int32_t *map = nullptr; uint8_t **chunks = nullptr; };
+void embed(const QTensor &W, const int *tokens, const half *const *rows, int T, float *out, gpuStream_t st, EmbdHi hi = {});
+#else
 void embed(const QTensor &W, const int *tokens, const half *const *rows, int T, float *out, gpuStream_t st);
+#endif
 void quant_act(const float *x, int64_t n, QAct out, gpuStream_t st);
 
 constexpr int TOPK = 64;
