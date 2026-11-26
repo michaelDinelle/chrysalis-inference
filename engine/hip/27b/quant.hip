@@ -34,6 +34,11 @@ __device__ __forceinline__ int q6_unpack(uint32_t lo4, uint32_t hi2) {
 __device__ __forceinline__ int dot16(int4 w, int4 x, int acc) {
     return dot4(w.w, x.w, dot4(w.z, x.z, dot4(w.y, x.y, dot4(w.x, x.x, acc))));
 }
+__device__ __forceinline__ int4 ld16_nt(const void *p) {
+    typedef int i4v __attribute__((ext_vector_type(4)));
+    const i4v v = __builtin_nontemporal_load((const i4v *)p);
+    return make_int4(v[0], v[1], v[2], v[3]);
+}
 
 
 template <int QT, int T, int R>
@@ -45,7 +50,7 @@ __device__ __forceinline__ void rows_dot(const QTensor *const W[R], const int ro
 #pragma unroll
             for (int r = 0; r < R; r++) {
                 const int8_t *wr = (const int8_t *)W[r]->q + (size_t)row[r] * K + ch * 32;
-                w0[r] = *(const int4 *)wr; w1[r] = *(const int4 *)(wr + 16);
+                w0[r] = ld16_nt(wr); w1[r] = ld16_nt(wr + 16);
                 dw[r] = __half2float(W[r]->d[(size_t)row[r] * (K / 32) + ch]);
             }
 #pragma unroll
@@ -64,7 +69,7 @@ __device__ __forceinline__ void rows_dot(const QTensor *const W[R], const int ro
 #pragma unroll
             for (int r = 0; r < R; r++) {
                 const size_t gsb = (size_t)row[r] * (K / 256) + sb;
-                const int4 w = *(const int4 *)(W[r]->q + (size_t)row[r] * (K / 2) + sb * 128 + ib * 16);
+                const int4 w = ld16_nt(W[r]->q + (size_t)row[r] * (K / 2) + sb * 128 + ib * 16);
                 const int2 p0 = iq4_lookup(w.x), p1 = iq4_lookup(w.y), p2 = iq4_lookup(w.z), p3 = iq4_lookup(w.w);
                 lo[r] = make_int4(p0.x, p1.x, p2.x, p3.x); hi[r] = make_int4(p0.y, p1.y, p2.y, p3.y);
                 dl[r] = __half2float(W[r]->d[gsb]) * iq4_scale(*W[r], gsb, ib);
@@ -86,8 +91,8 @@ __device__ __forceinline__ void rows_dot(const QTensor *const W[R], const int ro
             for (int r = 0; r < R; r++) {
                 const size_t gsb = (size_t)row[r] * (K / 256) + sb;
                 const uint8_t *ql = W[r]->q + (size_t)row[r] * (K / 2) + sb * 128 + h * 64 + c * 16;
-                const int4 A = *(const int4 *)ql, B = *(const int4 *)(ql + 32);
-                const int4 H = *(const int4 *)(W[r]->qh + (size_t)row[r] * (K / 4) + sb * 64 + h * 32 + c * 16);
+                const int4 A = ld16_nt(ql), B = ld16_nt(ql + 32);
+                const int4 H = ld16_nt(W[r]->qh + (size_t)row[r] * (K / 4) + sb * 64 + h * 32 + c * 16);
                 const int8_t *s8 = (const int8_t *)W[r]->sc + gsb * 16 + h * 8 + c;
                 const float dd = __half2float(W[r]->d[gsb]);
                 q[r][0] = make_int4(q6_unpack(A.x, H.x), q6_unpack(A.y, H.y), q6_unpack(A.z, H.z), q6_unpack(A.w, H.w));
@@ -119,42 +124,43 @@ __device__ __forceinline__ void rows_dot_any(const QTensor *const W[R], const in
     else rows_dot<Q8_0, T, R>(W, row, lane, x, acc);
 }
 
-template <int T, int R>
-__global__ __launch_bounds__(256) void k_gemv(GemvArgs a) {
-    int row = (blockIdx.x * 8 + threadIdx.x / 32) * R, s = 0;
+template <int T>
+__global__ __launch_bounds__(128) void k_gemv(GemvArgs a) {
+    int row = blockIdx.x * 4 + threadIdx.x / 32, s = 0;
     const int lane = threadIdx.x % 32;
     while (s < a.nseg - 1 && row >= a.seg[s].W.rows) row -= a.seg[s++].W.rows;
     if (row >= a.seg[s].W.rows) return;
-    const QTensor *W[R]; int rows[R];
-    float acc[R][T] = {};
+    const QTensor *W[1] = {&a.seg[s].W};
+    const int rows[1] = {row};
+    float acc[1][T] = {};
+    rows_dot_any<T, 1>(W, rows, lane, a.x, acc);
 #pragma unroll
-    for (int r = 0; r < R; r++) { W[r] = &a.seg[s].W; rows[r] = row + r; }
-    rows_dot_any<T, R>(W, rows, lane, a.x, acc);
-#pragma unroll
-    for (int r = 0; r < R; r++)
-#pragma unroll
-        for (int t = 0; t < T; t++) {
-            const float v = warp_sum(acc[r][t]);
-            if (lane == 0) {
-                float *o = a.seg[s].y + (size_t)t * a.seg[s].ldy + row + r;
-                *o = a.mode == GEMV_ADD ? *o + v : v;
-            }
+    for (int t = 0; t < T; t++) {
+        const float v = warp_sum(acc[0][t]);
+        if (lane == 0) {
+            float *o = a.seg[s].y + (size_t)t * a.seg[s].ldy + row;
+            *o = a.mode == GEMV_ADD ? *o + v : v;
         }
+    }
 }
 
 template <int T>
-__global__ __launch_bounds__(1024) void k_gemv_glu(GemvArgs a) {
+__global__ __launch_bounds__(512) void k_gemv_glu(GemvArgs a) {
     __shared__ float act[T][32];
     const int wave = threadIdx.x / 32, lane = threadIdx.x % 32, N = a.seg[0].W.rows;
-    const int base = blockIdx.x * 32, row = base + wave;
+    const int base = blockIdx.x * 32;
     const QTensor *W[2] = {&a.seg[0].W, &a.up};
-    const int rows[2] = {row, row};
-    float acc[2][T] = {};
-    rows_dot_any<T, 2>(W, rows, lane, a.x, acc);
+    for (int p = 0; p < 2; p++) {
+        const int r_off = p * 16 + wave, row = base + r_off;
+        const int rows[2] = {row, row};
+        float acc[2][T] = {};
+        if (a.seg[0].W.type == IQ4_XS) rows_dot<IQ4_XS, T, 2>(W, rows, lane, a.x, acc);
+        else rows_dot<Q8_0, T, 2>(W, rows, lane, a.x, acc);
 #pragma unroll
-    for (int t = 0; t < T; t++) {
-        const float v = silu(warp_sum(acc[0][t])) * warp_sum(acc[1][t]);
-        if (lane == 0) act[t][wave] = v;
+        for (int t = 0; t < T; t++) {
+            const float v = silu(warp_sum(acc[0][t])) * warp_sum(acc[1][t]);
+            if (lane == 0) act[t][r_off] = v;
+        }
     }
     __syncthreads();
     if (wave < T) {
@@ -192,7 +198,7 @@ __device__ __forceinline__ void chunk_dot(const QTensor &W, int row0, int ch, co
         for (int r = 0; r < R; r++) {
             const int row = row0 + r;
             const int8_t *wr = (const int8_t *)W.q + (size_t)row * K + ch * 32;
-            w0[r] = *(const int4 *)wr; w1[r] = *(const int4 *)(wr + 16);
+            w0[r] = ld16_nt(wr); w1[r] = ld16_nt(wr + 16);
             dw[r] = __half2float(W.d[(size_t)row * (K / 32) + ch]);
         }
 #pragma unroll
@@ -209,7 +215,7 @@ __device__ __forceinline__ void chunk_dot(const QTensor &W, int row0, int ch, co
         for (int r = 0; r < R; r++) {
             const int row = row0 + r;
             const size_t gsb = (size_t)row * (K / 256) + sb;
-            const int4 w = *(const int4 *)(W.q + (size_t)row * (K / 2) + sb * 128 + ib * 16);
+            const int4 w = ld16_nt(W.q + (size_t)row * (K / 2) + sb * 128 + ib * 16);
             const int2 p0 = iq4_lookup(w.x), p1 = iq4_lookup(w.y), p2 = iq4_lookup(w.z), p3 = iq4_lookup(w.w);
             lo[r] = make_int4(p0.x, p1.x, p2.x, p3.x); hi[r] = make_int4(p0.y, p1.y, p2.y, p3.y);
             dl[r] = __half2float(W.d[gsb]) * iq4_scale(W, gsb, ib);
@@ -229,8 +235,8 @@ __device__ __forceinline__ void chunk_dot(const QTensor &W, int row0, int ch, co
             const int row = row0 + r;
             const size_t gsb = (size_t)row * (K / 256) + sb;
             const uint8_t *ql = W.q + (size_t)row * (K / 2) + sb * 128 + h * 64 + cc * 16;
-            const int4 qa = *(const int4 *)ql, qb = *(const int4 *)(ql + 32);
-            const int4 H = *(const int4 *)(W.qh + (size_t)row * (K / 4) + sb * 64 + h * 32 + cc * 16);
+            const int4 qa = ld16_nt(ql), qb = ld16_nt(ql + 32);
+            const int4 H = ld16_nt(W.qh + (size_t)row * (K / 4) + sb * 64 + h * 32 + cc * 16);
             const int8_t *s8 = (const int8_t *)W.sc + gsb * 16 + h * 8 + cc;
             const float dd = __half2float(W.d[gsb]);
             q[r][0] = make_int4(q6_unpack(qa.x, H.x), q6_unpack(qa.y, H.y), q6_unpack(qa.z, H.z), q6_unpack(qa.w, H.w));
@@ -301,8 +307,10 @@ __global__ __launch_bounds__(256) void k_gemv_staged(GemvArgs a) {
 
 template <int T>
 static void gemv_launch(const GemvArgs &a, int rows, hipStream_t st) {
-    if (a.mode == GEMV_GLU) k_gemv_glu<T><<<rows / 32, 1024, 0, st>>>(a);
-    else if constexpr (T <= 4) k_gemv<T, 1><<<(rows + 7) / 8, 256, 0, st>>>(a);
+    if (a.mode == GEMV_GLU) {
+        if (a.seg[0].W.type == Q6_K) FAIL("gemv: Q6_K GLU unsupported");
+        k_gemv_glu<T><<<rows / 32, 512, 0, st>>>(a);
+    } else if constexpr (T <= 4) k_gemv<T><<<(rows + 3) / 4, 128, 0, st>>>(a);
     else if (a.seg[0].W.type == Q6_K) k_gemv_staged<T, 2, 64><<<(rows + 15) / 16, 256, 0, st>>>(a);
     else if constexpr (T < 8) k_gemv_staged<T, 2, 32, 2><<<(rows + 15) / 16, 256, 0, st>>>(a);
     else k_gemv_staged<T, 2, 32><<<(rows + 15) / 16, 256, 0, st>>>(a);
@@ -514,10 +522,6 @@ __global__ void k_dequant(QTensor W, half *out, int64_t nchunks) {
         store16(o + 32, make_int4(q6_unpack(B.x, H.x >> 2), q6_unpack(B.y, H.y >> 2), q6_unpack(B.z, H.z >> 2), q6_unpack(B.w, H.w >> 2)), dd * sc[2]);
         store16(o + 64, make_int4(q6_unpack(A.x >> 4, H.x >> 4), q6_unpack(A.y >> 4, H.y >> 4), q6_unpack(A.z >> 4, H.z >> 4), q6_unpack(A.w >> 4, H.w >> 4)), dd * sc[4]);
         store16(o + 96, make_int4(q6_unpack(B.x >> 4, H.x >> 6), q6_unpack(B.y >> 4, H.y >> 6), q6_unpack(B.z >> 4, H.z >> 6), q6_unpack(B.w >> 4, H.w >> 6)), dd * sc[6]);
-    } else if (W.type == F16) {
-        const int4 *f = (const int4 *)((const half *)W.f + ch * 32);
-        int4 *o = (int4 *)(out + ch * 32);
-        o[0] = f[0]; o[1] = f[1]; o[2] = f[2]; o[3] = f[3];
     }
 }
 
