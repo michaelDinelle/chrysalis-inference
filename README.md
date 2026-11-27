@@ -213,7 +213,7 @@ Start Chrysalis with `chrysalis.sh --host 0.0.0.0`. The other computer needs [Op
 - **Strata**: IQ3_S (3.3 bits) and Q2_0 (2.3 bits). 0.2.13 on the RX 7900 with its RX 7900 switches on.
 - **Prompts**: short, 4K and 16K are Strata's standard benchmark, run through its own client code with 512-token answers.
   100K is the same kind of records at 98,878 tokens. The follow-up adds about 1,100 tokens to that chat.
-- **Rounds**: medians over two rounds on the RX 7900 and one on the Mac, run from October 30 to November 1, 2026.
+- **Rounds**: medians over two rounds on the RX 7900 and one on the Mac, run from October 30 to November 26, 2026.
 - **Error**: KL against Q8_0 over 1,082 tokens of prose, a technical explanation and Python. Strata's files ran in
   llama.cpp.
 - **Memory**: the peak private RAM of each server, pinned buffers included, and the peak footprint on the Mac.
@@ -222,19 +222,19 @@ Start Chrysalis with `chrysalis.sh --host 0.0.0.0`. The other computer needs [Op
 
 | | Chrysalis 7900 XTX (ROCm) | Strata IQ3_S 7900 XTX (ROCm) | Strata Q2_0 7900 XTX (ROCm) |
 | --- | ---: | ---: | ---: |
-| First token, short prompt | 0.24 s | 0.75 s | 0.37 s |
-| First token, 4K prompt | 1.8 s | 3.5 s | 3.0 s |
+| First token, short prompt | 0.25 s | 0.75 s | 0.37 s |
+| First token, 4K prompt | 1.9 s | 3.5 s | 3.0 s |
 | First token, 16K prompt | 5.9 s | 11.1 s | 10.2 s |
-| First token, 100K prompt | 37.7 s | 68.4 s | 63.2 s |
+| First token, 100K prompt | 37.2 s | 68.4 s | 63.2 s |
 | First token, follow-up in the 100K chat | 1.1 s | 2.1 s | 2.1 s |
-| Writing, short prompt | 91.8 tok/s | 72.5 tok/s | 104.2 tok/s |
-| Writing, 4K prompt | 91.2 tok/s | 69.4 tok/s | 96.0 tok/s |
-| Writing, 16K prompt | 86.2 tok/s | 76.7 tok/s | 93.7 tok/s |
-| Writing, 100K prompt | 82.3 tok/s | 67.8 tok/s | 85.0 tok/s |
-| Writing, follow-up in the 100K chat | 89.6 tok/s | 73.0 tok/s | 101.5 tok/s |
-| Error vs Q8_0, mean KL over 1,082 tokens | 0.0339 | 0.0550 | 0.187 |
-| Load time, to a first answer | 14.8 s | 20.6 s | 16.4 s |
-| Peak memory | 54.2 GB | 55.2 GB | 45.1 GB |
+| Writing, short prompt | 92.3 tok/s | 72.5 tok/s | 104.2 tok/s |
+| Writing, 4K prompt | 93.7 tok/s | 69.4 tok/s | 96.0 tok/s |
+| Writing, 16K prompt | 88.7 tok/s | 76.7 tok/s | 93.7 tok/s |
+| Writing, 100K prompt | 84.8 tok/s | 67.8 tok/s | 85.0 tok/s |
+| Writing, follow-up in the 100K chat | 91.1 tok/s | 73.0 tok/s | 101.5 tok/s |
+| Error vs Q8_0, mean KL over 1,082 tokens | 0.0330 | 0.0550 | 0.187 |
+| Load time, to a first answer | 14.6 s | 20.6 s | 16.4 s |
+| Peak memory | 55.0 GB | 55.2 GB | 45.1 GB |
 
 **Qwen3.8-Flash-Next, M4 Max**
 
@@ -283,26 +283,26 @@ Start Chrysalis with `chrysalis.sh --host 0.0.0.0`. The other computer needs [Op
 - **MLX**: 0.32.4 with mlx-lm 0.32.2 and mlx-community's 4-bit model, through `mlx_lm.server`, which has no MTP for this
   model. The 100K prompt ran with prefill steps of 512, because the default ran out of memory. The follow-up ran out of
   memory at 512 too.
-- **Rounds**: medians over two rounds for Chrysalis and one for llama.cpp and MLX, run from October 26 to November 11, 2026.
+- **Rounds**: medians over two rounds for Chrysalis and one for llama.cpp and MLX, run from October 26 to November 26, 2026.
 - **Error and memory**: as above. Chrysalis's footprint on the Mac includes its conversation snapshots.
 
 **Qwen3.8-27B, RX 7900 XTX**
 
 | | Chrysalis 7900 XTX (ROCm) | llama.cpp 7900 XTX (ROCm) |
 | --- | ---: | ---: |
-| First token, short prompt | 0.12 s | 0.31 s |
-| First token, 4K prompt | 2.8 s | 4.0 s |
-| First token, 16K prompt | 11.4 s | 16.9 s |
-| First token, 100K prompt | 91.9 s | 146 s |
+| First token, short prompt | 0.11 s | 0.31 s |
+| First token, 4K prompt | 2.7 s | 4.0 s |
+| First token, 16K prompt | 11.1 s | 16.9 s |
+| First token, 100K prompt | 90.1 s | 146 s |
 | First token, follow-up in the 100K chat | 1.7 s | 2.9 s |
-| Writing, short prompt | 105.8 tok/s | 68.4 tok/s |
-| Writing, 4K prompt | 92.2 tok/s | 57.2 tok/s |
-| Writing, 16K prompt | 82.4 tok/s | 51.5 tok/s |
-| Writing, 100K prompt | 74.8 tok/s | 34.7 tok/s |
-| Writing, follow-up in the 100K chat | 76.0 tok/s | 38.5 tok/s |
+| Writing, short prompt | 109.3 tok/s | 68.4 tok/s |
+| Writing, 4K prompt | 95.6 tok/s | 57.2 tok/s |
+| Writing, 16K prompt | 85.3 tok/s | 51.5 tok/s |
+| Writing, 100K prompt | 77.5 tok/s | 34.7 tok/s |
+| Writing, follow-up in the 100K chat | 77.6 tok/s | 38.5 tok/s |
 | Error vs Q8_0, mean KL over 1,082 tokens | 0.0117 | 0.0141 |
-| Load time, to a first answer | 1.6 s | 3.7 s |
-| Peak memory | 7.7 GB | 13.4 GB |
+| Load time, to a first answer | 3.7 s | 3.7 s |
+| Peak memory | 6.8 GB | 13.4 GB |
 
 **Qwen3.8-27B, M4 Max**
 

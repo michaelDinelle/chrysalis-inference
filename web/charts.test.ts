@@ -27,11 +27,15 @@ test("the README's tables and both charts come from media/charts.json", () => {
 
 test("a number changed by hand in the README is caught", () => {
   const root = copy();
-  edit(`${root}/README.md`, "| First token, short prompt | 0.24 s |", "| First token, short prompt | 0.20 s |");
+  const match = readFileSync(`${root}/README.md`, "utf8").match(/\| First token, short prompt \| ([^|]+?) \|/);
+  expect(match).not.toBeNull();
+  const was = match![1];
+  const fake = was === "0.20 s" ? "0.21 s" : "0.20 s";
+  edit(`${root}/README.md`, match![0], `| First token, short prompt | ${fake} |`);
   const { code, said } = check(root);
   expect(code).toBe(1);
-  expect(said).toContain("0.20 s");
-  expect(said).toContain("0.24 s");
+  expect(said).toContain(fake);
+  expect(said).toContain(was);
 });
 
 test("a new number that reaches neither the README nor the charts is caught for all three", () => {
