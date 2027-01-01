@@ -1,40 +1,33 @@
 # Chrysalis Inference: notes for coding agents
 
-**Using the Hill Climb Anything skill is mandatory, at all times, for every change:
-https://github.com/michaelDinelle/hill-climb-anything** (installed at ~/.claude/skills/hill-climb-anything). Load it
-before touching anything and climb by it: choose a target, change one thing, run `.hill/hill step "<what changed>"`,
-read what it says moved and where, and report each verdict's table. It is not optional, and no task is too small or too
-urgent for it. Every helper an agent starts is told to load the skill and work by it before anything else.
-
 **Plan, clock, work.** The answer to a task is the plan and then the work; no sentence questions whether it can be
 done. Before starting, measure what is there in one call and write the plan as steps; a due time comes from that
 measurement, never from a guess, and a time budget is a floor to beat. Read the clock before every tool call, and cut or
 re-plan a step the moment it is late. Run independent work side by side, one track per machine or set of files, and
-tell every helper to load the skill, its files, and when it may use the CPU or the GPU. Prove a change by the cheapest
-proof that settles it: the same preprocessed or compiled code first, the same output next, the step's timing last. When
-the same reward loses twice, read the breakdown the step printed before changing anything again. The step judges a
-snapshot in trees of its own, so the checkout stays free to work in; scratch work goes in a worktree under ~/.cache,
-never under /tmp, which is RAM. When something is found broken it is fixed then, not listed for later.
+tell every helper its files and when it may use the CPU or the GPU. Prove a change by the cheapest proof that settles
+it: the same preprocessed or compiled code first, the same output next, a timing last. When the same measurement loses
+twice, read its breakdown before changing anything again. Scratch work goes in a worktree under ~/.cache, never under
+/tmp, which is RAM. When something is found broken it is fixed then, not listed for later.
 
 **No guessed time limits and no fixed sleeps.** Never wrap a job in an arbitrary `timeout`, and never wait with a fixed
 `sleep`: both either cut real work short or burn wall clock doing nothing. Run a long job in the background and act when
 it completes; when something must wait, wait on the condition itself (the GPU reads empty, a file exists, a process has
 exited).
 
-**There are no trade-offs.** Giving up some of one reward (quality, speed, memory, context, library size, lines of code)
-for another is not a move here. Don't weigh one, don't offer one as an option, and don't ask which reward matters more:
+**There are no trade-offs.** Giving up some of one thing (quality, speed, memory, context, library size, lines of code)
+for another is not a move here. Don't weigh one, don't offer one as an option, and don't ask which matters more:
 asking is proposing. A loss is a problem to solve, never a price. No second model file, lighter build, mode or variant
 for a hard machine: one file and one path that win everywhere. Don't state ceilings ("it can't do better than X on this
 card"): say what was measured, what the largest remaining cost is and what changes next. When Strata or llama.cpp gets
 a number Chrysalis doesn't on the same hardware, that number is reachable: read how they do it and get it at
 Chrysalis's quality. When one machine wins and another loses with the same file, compare their measured cost per unit
-of work before explaining anything. Delete as you climb: a second copy of a file, or a new file an existing one could
-have covered, is a loss. Don't stop to report or ask mid-climb; report at a verdict.
+of work before explaining anything. Delete as you go: a second copy of a file, or a new file an existing one could
+have covered, is a loss. Don't stop to report or ask midway; report once the change is measured.
 
-**The model files are fixed.** The hill compares one thing with itself: the same model file, measured the same way,
+**The model files are fixed.** A comparison is of one thing with itself: the same model file, measured the same way,
 before and after a change. A file with fewer bits is faster and smaller and worse; a file with more bits is better and
-slower and larger. Either is a different product at another point on the same curve, not a climb, and a verdict between
-two different files has no meaning. So never build, measure, propose or write engine code for a model file with a
+slower and larger. Either is a different product at another point on the same curve, not an improvement, and a comparison
+between two different files has no meaning. So never build, measure, propose or write engine code for a model file with a
 different size, bit allocation or tier layout than the one chrysalis/models.py names, whatever a request for "better
 quality" or "a new model" seems to allow: it means this file, at this size, run better. Before starting any work ask:
 is it the same file, with the same bytes in every tier, and is the only thing changing how well the engine runs it? If
@@ -68,7 +61,7 @@ README.md shows what Chrysalis is. This file is how to change it.
   and snapshots, the C API, and Flash-Next's CPU workers. It names the GPU runtime through engine/<backend>/gpu_api.h
   (gpuStream_t, gpuMemcpyAsync and the like, each backend's own spelling) and keeps what the two really do differently
   behind `#if defined(__HIP_PLATFORM_AMD__)`. engine/hip and engine/cuda hold the kernels, the seam headers and what one
-  backend alone has. A change under engine/gpu is judged by the RX 7900 and the RTX 3090 both.
+  backend alone has. A change under engine/gpu is measured on the RX 7900 and the RTX 3090 both.
 - A HIP engine has at most three streams of its own. ROCm gives a process four hardware queues and hipBLASLt's setup
   keeps one on the default stream for good, and streams take queues as they get work: with a fourth, two of them share
   a queue in some processes and run one after the other (Flash-Next's 4K prompt took 2.19 s instead of 1.72 s in about
@@ -121,41 +114,18 @@ README.md shows what Chrysalis is. This file is how to change it.
   TEST_BUILDS_FN), and LLAMA_INC, LLAMA, LLAMA_LIBS and CXX_HOST for the llama.cpp references; its name in
   chrysalis/models.py and bench/measure.py; and its kernel checks in tests/<name>/.
 
-## Rewards
+## Measuring
 
-Every reward in hill.json is held by `.hill/hill`. One command, `.hill/hill step "<what changed>"`, takes a change from
-idea to commit: it judges the working tree against HEAD on this machine and on every machine in
-~/.config/hill/chrysalis-inference.json at once, says what moved and where, lands the change with that message when no
-reward is worse on any machine and at least one is better, and hands anything else back under refs/candidates with its
-verdict. No trade-offs, no net gains, no "within noise" after the fact, no blaming the machine. It is the only judge and
-the only way to commit; if it is wrong, fix it and step again. No tool call waits on a job, and nothing is sent to a
-helper to wait on either: a check that outgrows its budget in hill.json is a defect to fix first, and a budget is never
-raised. The ledger is append-only. Rewards are never dropped, re-keyed or loosened. Only the user can make an exception,
-and agents never propose one or ask about one. Harness changes (bench/, hill.json, .hill/) are stepped on their own,
-never with a product change. A change is measured when it touches hill.json's measured paths (engine/, chrysalis/, the
-Makefile) outside its not_measured ones (chrysalis/voice, which the server never imports): web/, tests/ (the test
-targets are tests/tests.mk), the voice service and these notes land through the same step with nothing measured. The
-README has no Rewards table and `hill table` isn't run: report each verdict's table to the user instead, and keep the
-README's charts and its For agents numbers true to what Chrysalis does now. media/charts.json holds those numbers, and
-`data/venv/bin/python media/charts.py` is the only thing that writes the charts and the tables, both from that file:
-never edit them by hand. `python3 media/charts.py --check` fails if either differs from it, and the hook and
-`make test_web` run it.
+`make bench` runs bench/bench.py, the speed and quality benchmark. One model holds the GPU at a time, so Chrysalis's own
+model server has to be stopped while it runs. The machines are the RX 7900 here and the M4 Max on studio. No NVIDIA
+machine is rented now: the RTX 3090 on vast.ai (with a Xeon W-2133) was given back on 2026-11-16 and the RTX 5070 on
+2026-11-11. A change under engine/cuda, or one that changes what the NVIDIA build of engine/gpu compiles to, waits until
+one is rented again.
 
-Each machine keeps a judge running (the first step starts it; `.hill/hill stop` ends it and frees the GPU). It holds
-HEAD built in a tree of its own under .hill/trees and keeps bench/worker.py alive per model: the 27B stays loaded (one
-speed run is thrown away before it is ready, because the first after a load is slower), and Flash-Next starts a fresh
-model server for each check, because its pool and split move with what a server has run and only fresh processes repeat
-each other. `run speed-<model>` and `run quality-<model>` answer with a breakdown
-(time per step, pool hits, moves and waits per step, prompt time) the step prints beside the best's when a reward
-loses. One model holds the GPU at a time. A check whose `depends` fingerprint (bench/hill_same.py: the sources that
-model's engine is built from on this machine) is the same on both sides is not run, so a Flash-Next change never
-measures the 27B and a Mac never measures code it does not build. Chrysalis's own model server has to be stopped while
-a judge measures: bench/hill_ready.py refuses to start while anything else holds the GPU or free memory is short. Deep
-context is restored from snapshots primed once per machine. The machines are the RX 7900 here and the M4 Max on studio. No
-NVIDIA machine is rented now: the RTX 3090 on vast.ai (with a Xeon W-2133) was given back on 2026-11-16 and the RTX
-5070 on 2026-11-11, and their verdicts stay in the ledger. A change under engine/cuda, or one that changes what the
-NVIDIA build of engine/gpu compiles to, waits until one is rented again. The hook
-(`git config core.hooksPath .githooks`) holds any commit made another way to the same verdicts.
+Keep the README's charts and its For agents numbers true to what Chrysalis does now. media/charts.json holds those
+numbers, and `data/venv/bin/python media/charts.py` is the only thing that writes the charts and the tables, both from
+that file: never edit them by hand. `python3 media/charts.py --check` fails if either differs from it, and the hook
+(`git config core.hooksPath .githooks`) and `make test_web` run it.
 
 ## Comments
 

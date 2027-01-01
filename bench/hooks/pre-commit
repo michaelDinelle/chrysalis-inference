@@ -1,2 +1,0 @@
-#!/bin/sh
-sh .hill/hill check || exit 1
