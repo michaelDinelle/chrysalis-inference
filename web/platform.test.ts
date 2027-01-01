@@ -71,7 +71,7 @@ test("cancelling a download removes what had arrived of that model, weights and 
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("the download the terminal watches counts each file once: the library reports a file being rebuilt and its bytes arriving as two bars of the same size, and the line read from the downloader never claims more than the files hold", () => {
+test("the download the terminal watches counts each file once: the library reports a file being rebuilt and its bytes arriving as two bars of the same size, and the line read from the downloader never claims more than the files hold, the weights, the vision tower and the tokenizer", () => {
   const dir = mkdtempSync(`${tmpdir()}/chrysalis-watched-`), py = python();
   try {
     mkdirSync(`${dir}/chrysalis`);
@@ -97,9 +97,9 @@ test("the download the terminal watches counts each file once: the library repor
       return { code: p.exitCode, shown: [...p.stderr.toString().matchAll(/([\d.]+) \/ ([\d.]+) GB/g)].map((m) => [Number(m[1]), Number(m[2])]) };
     };
     const watched = said(WATCHED), counted = watched.shown.map(([done]) => done);
-    expect([watched.code, watched.shown.length > 2, Math.max(...counted), new Set(watched.shown.map(([, total]) => total)).size]).toEqual([0, true, 3, 1]);
-    expect(counted.some((done) => done > 0 && done < 3)).toBe(true);
+    expect([watched.code, watched.shown.length > 2, Math.max(...counted), new Set(watched.shown.map(([, total]) => total)).size]).toEqual([0, true, 4.5, 1]);
+    expect(counted.some((done) => done > 0 && done < 4.5)).toBe(true);
     const twice = said("import sys\nclass Shown:\n    def __init__(self, out):\n        self.out = out\n    def isatty(self):\n        return True\n    def write(self, text):\n        return self.out.write(text)\n    def flush(self):\n        self.out.flush()\nsys.stderr = Shown(sys.stderr)\nfrom chrysalis import get\nget.fetch(sys.argv[1])");
-    expect(Math.max(...twice.shown.map(([done]) => done))).toBeGreaterThan(3);
+    expect(Math.max(...twice.shown.map(([done]) => done))).toBeGreaterThan(4.5);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }, 30_000);
